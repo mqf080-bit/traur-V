@@ -28,6 +28,23 @@ end-to-end hook testing.
 Adding a detection pattern is usually a `data/patterns.toml` entry plus a test.
 See `CLAUDE.md` in each directory for the local conventions.
 
+## Testing & Red-Team Policy
+
+All tests run offline (`cargo test --locked`):
+
+- **Unit & regression tests** (`src/**`, `tests/feature_tests.rs`, `tests/bypass_regressions.rs`, `tests/wrapper_tests.rs`)
+- **Offline corpus** (`tests/corpus_cases.rs`): real benign AUR packages (`tests/corpus/benign/`) enforce the false-positive budget (`0` packages at `SKETCHY` or worse; `OK` and `TRUSTED` both pass), while incident samples (`tests/corpus/malicious/`) enforce the recall floor.
+- **Mainstream differential red-team suite** (`tests/mainstream_redteam.rs`): clones real benign mainstream packages (e.g., `google-chrome`, `paru`, `zen-browser-bin`, `obsidian`, `llama.cpp-vulkan`) and verifies both sides:
+  1. Unmodified mainstream packages must stay at `OK` or better (`<= Tier::Ok`).
+  2. Injecting realistic supply-chain payloads (combined obfuscation, offline `-bin` source hijacks, 0-day named npm installs inside `makedepends=('npm')` repos, Rust/C `.patch` backdoors, committed ELF binaries, `.install` exfil, `.desktop` `Exec=` hijacks, Python `b64decode+urlopen` `exec()`) into those *same* packages must never pass as `TRUSTED`.
+
+When to add or run red-team cases:
+
+1. **Every PR / CI & `pkg/PKGBUILD` `check()`**: runs automatically with `cargo test`.
+2. **Whenever relaxing a rule or fixing a false positive**: add a boundary-adjacent poisoned mutation on the *exact* benign package whose rule you relaxed (e.g., relaxing `makedepends=('npm')` requires verifying a named external npm install on that same package still alerts).
+3. **Post-incident / new attack technique**: write a failing red-team mutation against 1–2 real mainstream packages first (red-team TDD), then implement detection until both the red-team test and the full benign corpus pass.
+4. **After syncing with upstream / before release**: run `cargo test --locked` and `cargo test --test corpus_cases -- --nocapture` to verify neither precision nor recall regressed.
+
 ## Release process
 
 Releases are built by CI, not on a developer machine. The workflow is

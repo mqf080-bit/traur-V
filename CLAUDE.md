@@ -58,6 +58,15 @@ sudo install -Dm644 hook/traur.hook /usr/share/libalpm/hooks/traur.hook
 
 Edit `data/patterns.toml`. Each pattern has: `id`, `pattern` (regex), `points`, `description`, `override_gate` (bool). Patterns are grouped by feature section name.
 
+## Offline red-team testing discipline
+
+Do not rely solely on toy 5-line fixtures. Real AUR packages carry context (`makedepends=('npm')`, `chrome-sandbox` SUID, split `.install` scripts, `build () {` spacing, real GitHub URLs) that interacts with contextual downgrades and parsers.
+
+- **Policy**: Unmodified mainstream packages pass at `OK` or better (`<= Tier::Ok`); poisoned mutations of those same packages in `tests/mainstream_redteam.rs` must never score `TRUSTED`.
+- **When fixing false positives**: For every rule relaxation or allowlist addition, pair it with a boundary-adjacent poisoned mutation on the same real benign package in `tests/mainstream_redteam.rs` so relaxing a rule cannot silently open an evasion hole.
+- **When adding incident coverage**: Reproduce the attack by mutating a real package from `tests/corpus/benign/` first (confirming it slips through before the fix), then implement detection and verify `cargo test --offline` stays green with `0` benign corpus false positives.
+- **When modifying `hook/makepkg-wrapper.sh`**: Run `tests/wrapper_tests.rs` to verify `PKGBUILD` is never `source`d before `traur scan` completes.
+
 ## Release
 
 Use `/release <version>` in Claude Code to run the full release workflow (bump version, build, GitHub release, update sha256sums, push to both AUR repos).
