@@ -32,7 +32,7 @@ static SRCINFO_INSTALL_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// High-confidence injection patterns checked ONLY on `+` added lines of
-/// `.patch`/`.diff` files (near-zero false positives on C/C++/kernel patches).
+/// `.patch`/`.diff` files (near-zero false positives on C/C++/Rust/kernel patches).
 static PATCH_INJECT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?x)
@@ -40,16 +40,37 @@ static PATCH_INJECT_RE: LazyLock<Regex> = LazyLock::new(|| {
         | wget\s[^|\n]*\|\s*(ba|z|da|k|a)?sh\b
         | (curl|wget)\s[^|\n]*\|\s*(python[23]?|perl|ruby|node|php)\b
         | /dev/tcp/
-        | \b(nc|ncat)\s+[^;&|\n]*(-e|-c)\s
-        | exec\s*\(\s*(urlopen|requests\.get|urllib)
+        | \b(nc|ncat)\s+[^\n]*(\b\d{1,3}(?:\.\d{1,3}){3}\b|\s-[ec]\s)
+        | exec\s*\([^\n]*(urlopen|requests\.get|urllib|b64decode)
         | base64\s+(\S+\s+)*(-d|--decode)[^|\n]*\|\s*(ba|z|da|k|a)?sh\b
         | \b(atomic-lockfile|lockfile-js|js-digest|scales\.bpf|systemd-initd)\b
-        | (child_process|os\.system|subprocess\.(Popen|run|call))[^\n]*(curl|wget|/dev/tcp|base64|\.onion)
+        | (Command::new|system\s*\(|popen\s*\(|execve?\s*\(|child_process|os\.system|subprocess\.(Popen|run|call))[^\n]*(curl|wget|/dev/tcp|base64|\.onion|\bnc\s|\bncat\b|\bsocat\b|\benv\s*\|)
+        | (\.ssh/(id_rsa|id_ed25519|authorized_keys)|/etc/shadow|\.aws/credentials|\.gnupg/private-keys)
         | \.onion[/:]
         ",
     )
     .unwrap()
 });
+
+/// Hardcoded non-loopback IPv4 literal in a patch `+` line (compositional check).
+static PATCH_RAW_IP_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?\b").unwrap()
+});
+
+/// Network socket or shell spawn call in a patch `+` line (compositional check).
+static PATCH_NET_CALL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(TcpStream::connect|UdpSocket::bind|\bsocket\s*\(|\bconnect\s*\(|urllib|requests\.|http\.Get|Command::new|\bcurl\b|\bwget\b|\bnc\s|\bncat\b)",
+    )
+    .unwrap()
+});
+
+fn patch_has_non_local_ip(text: &str) -> bool {
+    PATCH_RAW_IP_RE.captures_iter(text).any(|caps| {
+        let ip = &caps[1];
+        !ip.starts_with("127.") && ip != "0.0.0.0" && !ip.starts_with("255.")
+    })
+}
 
 pub struct RepoFilesAnalysis;
 
@@ -115,10 +136,17 @@ impl Feature for RepoFilesAnalysis {
                         .map(|l| &l[1..])
                         .collect();
                     let added_body = added_lines.join("\n");
-                    if PATCH_INJECT_RE.is_match(&added_body) {
+                    let direct_hit = PATCH_INJECT_RE.is_match(&added_body);
+                    let composite_ip_net =
+                        !direct_hit && patch_has_non_local_ip(&added_body) && PATCH_NET_CALL_RE.is_match(&added_body);
+                    if direct_hit || composite_ip_net {
                         let matched = added_lines
                             .iter()
-                            .find(|l| PATCH_INJECT_RE.is_match(l))
+                            .find(|l| {
+                                PATCH_INJECT_RE.is_match(l)
+                                    || (composite_ip_net
+                                        && (patch_has_non_local_ip(l) || PATCH_NET_CALL_RE.is_match(l)))
+                            })
                             .map(|l| format!("{}: {}", file.rel_path, l.trim()));
                         signals.push(Signal {
                             id: "P-REPO-PATCH-MALICIOUS".to_string(),

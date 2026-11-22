@@ -51,6 +51,14 @@ pub fn apply(ctx: &PackageContext, signals: &mut [Signal]) {
     let has_remote_install = signals
         .iter()
         .any(|s| JS_REMOTE_SIGNALS.contains(&base_id(&s.id)));
+    let named_external_pkgs = crate::shared::npm::extract_npm_package_names(pkgbuild);
+    // Only downgrade a build-time npm/bun install to Fact when it's a bare
+    // lockfile install (`npm install` / `npm ci`) OR when online npm deep
+    // inspection ran (`ctx.npm_info.is_some()`) and found no issues.
+    // An unverified named external package (`npm install 0day-pkg`) in offline
+    // mode stays a scored Capability so it prompts review before `build()`.
+    let external_pkgs_verified_or_absent =
+        named_external_pkgs.is_empty() || ctx.npm_info.is_some();
 
     for signal in signals.iter_mut() {
         let base = base_id(&signal.id);
@@ -62,13 +70,21 @@ pub fn apply(ctx: &PackageContext, signals: &mut [Signal]) {
             signal.role = crate::shared::scoring::SignalRole::Fact;
         }
 
-        // A declared npm/pnpm/bun build dependency makes the install a fact.
-        // A remote tarball or a known campaign package name keeps it scored.
+        // A declared npm/pnpm/bun build dependency makes a bare lockfile install
+        // (or an online-verified package) a fact. Remote tarballs, campaign names,
+        // or unverified named third-party packages stay scored.
         if JS_INSTALL_SIGNALS.contains(&base) && declares_js_toolchain && !has_remote_install {
-            signal.role = crate::shared::scoring::SignalRole::Fact;
-            signal.description.push_str(
-                " (declared in makedepends; treated as a declared build dependency)",
-            );
+            if external_pkgs_verified_or_absent {
+                signal.role = crate::shared::scoring::SignalRole::Fact;
+                signal.description.push_str(
+                    " (declared in makedepends; treated as a declared build dependency)",
+                );
+            } else {
+                signal.description.push_str(&format!(
+                    " (unverified named external package(s): {})",
+                    named_external_pkgs.join(", ")
+                ));
+            }
         }
     }
 }

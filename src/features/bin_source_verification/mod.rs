@@ -30,31 +30,48 @@ const TRUSTED_VENDOR_PAIRS: &[(&str, &str)] = &[
     ("mozilla.org", "download-installer.cdn.mozilla.net"),
     ("discord.com", "dl.discordapp.net"),
     ("discord.com", "cdn.discordapp.com"),
+    ("openoffice.org", "apache.org"),
 ];
 
 pub struct BinSourceVerification;
 
 impl Feature for BinSourceVerification {
     fn analyze(&self, ctx: &PackageContext) -> Vec<Signal> {
-        if !ctx.name.ends_with("-bin") {
-            return Vec::new();
-        }
-
         let Some(ref content) = ctx.pkgbuild_content else {
             return Vec::new();
         };
 
-        let Some(ref meta) = ctx.metadata else {
+        let vars = collect_simple_vars(content);
+        let is_bin_pkg = ctx.name.ends_with("-bin")
+            || vars
+                .get("pkgname")
+                .map(|p| resolve_known_vars(p, &vars))
+                .is_some_and(|p| p.ends_with("-bin"));
+        if !is_bin_pkg {
             return Vec::new();
+        }
+
+        // Prefer AUR RPC metadata URL when online; fall back to PKGBUILD `url=`
+        // (resolved against top-level vars) or `.SRCINFO` `url =` when scanning
+        // offline directories (`traur scan --dir`, `makepkg-wrapper.sh`).
+        let upstream_url_owned = if let Some(ref meta) = ctx.metadata {
+            meta.url.clone()
+        } else {
+            vars.get("url")
+                .map(|u| {
+                    let u1 = resolve_known_vars(u, &vars);
+                    resolve_known_vars(&u1, &vars)
+                })
+                .or_else(|| ctx.srcinfo_content.as_deref().and_then(extract_srcinfo_url))
         };
 
-        let Some(ref upstream_url) = meta.url else {
+        let Some(ref upstream_url) = upstream_url_owned else {
             return Vec::new();
         };
 
         let upstream_domain = match extract_domain(upstream_url) {
-            Some(d) => d,
-            None => return Vec::new(),
+            Some(d) if !d.contains('$') => d,
+            _ => return Vec::new(),
         };
         let upstream_org = extract_github_org(upstream_url);
         let up_normalized = normalize_domain(&upstream_domain);
@@ -83,27 +100,27 @@ impl Feature for BinSourceVerification {
             }
 
             let src_normalized = normalize_domain(&src_domain);
+            let src_org = extract_github_org(raw_url);
 
-            if src_normalized == "github.com" && up_normalized == "github.com" {
-                let src_org = extract_github_org(raw_url);
-                if let (Some(u_org), Some(s_org)) = (&upstream_org, &src_org) {
-                    if s_org.contains('$') || u_org.contains('$') {
-                        continue;
-                    }
-                    if !u_org.eq_ignore_ascii_case(s_org) && !saw_github_org_mismatch {
-                        saw_github_org_mismatch = true;
-                        signals.push(Signal {
-                            id: "B-BIN-GITHUB-ORG-MISMATCH".to_string(),
-                            category: SignalCategory::Behavioral,
-                            role: SignalRole::Provenance,
-                            points: 50,
-                            description: format!(
-                                "-bin package upstream is github.com/{u_org} but source downloads from github.com/{s_org}"
-                            ),
-                            is_override_gate: false,
-                            matched_line: Some(raw_url.clone()),
-                        });
-                    }
+            // GitHub-family comparison (github.com, raw.githubusercontent.com,
+            // codeload.github.com, and `<org>.github.io` upstream pages).
+            if let (Some(u_org), Some(s_org)) = (&upstream_org, &src_org) {
+                if s_org.contains('$') || u_org.contains('$') {
+                    continue;
+                }
+                if !u_org.eq_ignore_ascii_case(s_org) && !saw_github_org_mismatch {
+                    saw_github_org_mismatch = true;
+                    signals.push(Signal {
+                        id: "B-BIN-GITHUB-ORG-MISMATCH".to_string(),
+                        category: SignalCategory::Pkgbuild,
+                        role: SignalRole::Capability,
+                        points: 90,
+                        description: format!(
+                            "-bin package upstream is github.com/{u_org} but source downloads from github.com/{s_org}"
+                        ),
+                        is_override_gate: false,
+                        matched_line: Some(raw_url.clone()),
+                    });
                 }
                 continue;
             }
@@ -116,7 +133,7 @@ impl Feature for BinSourceVerification {
                 continue;
             }
 
-            if src_normalized == "github.com"
+            if src_org.is_some()
                 && github_release_matches_upstream_brand(raw_url, &up_normalized)
             {
                 continue;
@@ -144,9 +161,9 @@ impl Feature for BinSourceVerification {
                 saw_domain_mismatch = true;
                 signals.push(Signal {
                     id: "B-BIN-DOMAIN-MISMATCH".to_string(),
-                    category: SignalCategory::Behavioral,
-                    role: SignalRole::Provenance,
-                    points: 30,
+                    category: SignalCategory::Pkgbuild,
+                    role: SignalRole::Capability,
+                    points: 60,
                     description: format!(
                         "-bin package upstream is {upstream_domain} but source downloads from {src_domain}"
                     ),
@@ -158,6 +175,15 @@ impl Feature for BinSourceVerification {
 
         signals
     }
+}
+
+fn extract_srcinfo_url(srcinfo: &str) -> Option<String> {
+    srcinfo
+        .lines()
+        .filter_map(|l| l.trim().split_once(" = "))
+        .find(|(k, _)| *k == "url")
+        .map(|(_, v)| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 fn extract_source_urls(content: &str, upstream_url: &str) -> Vec<String> {
@@ -291,14 +317,24 @@ fn extract_domain(url: &str) -> Option<String> {
 fn extract_github_org(url: &str) -> Option<String> {
     let after_scheme = url.split("://").nth(1)?;
     let host = after_scheme.split('/').next()?;
-    if !normalize_domain(host).ends_with("github.com") {
-        return None;
+    let norm = normalize_domain(host);
+    // GitHub Pages (`<org>.github.io/...`) -> org is the subdomain label.
+    if let Some(org) = norm.strip_suffix(".github.io")
+        && !org.is_empty()
+        && !org.contains('.')
+    {
+        return Some(org.to_lowercase());
     }
-    let path_part = after_scheme.split('/').nth(1)?;
-    if path_part.is_empty() {
-        return None;
+    if norm == "github.com"
+        || norm == "raw.githubusercontent.com"
+        || norm == "codeload.github.com"
+    {
+        let path_part = after_scheme.split('/').nth(1)?;
+        if !path_part.is_empty() {
+            return Some(path_part.to_lowercase());
+        }
     }
-    Some(path_part.to_lowercase())
+    None
 }
 
 fn normalize_domain(domain: &str) -> String {

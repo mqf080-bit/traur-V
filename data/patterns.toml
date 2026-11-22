@@ -244,9 +244,9 @@ override_gate = false
 # Python remote code execution
 [[pkgbuild_analysis]]
 id = "P-PYTHON-EXEC-URL"
-pattern = 'exec\s*\(\s*(urlopen|requests\.get|urllib)'
+pattern = 'exec\s*\([^\n]*(urlopen|requests\.get|urllib|httpx\.get)|exec\s*\([^\n]*b64decode'
 points = 90
-description = "Python fetch-and-execute (exec with URL fetch)"
+description = "Python fetch-and-execute or base64-decoded exec()"
 override_gate = true
 
 [[pkgbuild_analysis]]

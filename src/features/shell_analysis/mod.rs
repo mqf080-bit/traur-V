@@ -47,10 +47,13 @@ const BUILD_COMMANDS: &[&str] = &[
 // --- Regexes (compiled once) ---
 
 /// Matches simple variable assignments: VAR=value, VAR="value", VAR='value'
-/// Also handles semicolon-separated: a=cu;b=rl
+/// Handles semicolon-separated (`a=cu;b=rl`), whitespace-separated (`a=cu b=rl`),
+/// and `export`/`local` prefixes.
 static ASSIGN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?:^|;)\s*([A-Za-z_][A-Za-z0-9_]*)=(?:"([^"]*)"|'([^']*)'|([^;"'\s]*))"#)
-        .unwrap()
+    Regex::new(
+        r#"(?:^|[;\s])(?:(?:export|local)\s+)?([A-Za-z_][A-Za-z0-9_]*)=(?:"([^"]*)"|'([^']*)'|([^;\s]+))"#,
+    )
+    .unwrap()
 });
 
 /// Matches variable references: $VAR or ${VAR}
@@ -190,14 +193,20 @@ fn build_var_env(content: &str) -> HashMap<String, String> {
             if standard.contains(name) {
                 continue;
             }
-            // Value is in group 2 (double-quoted), 3 (single-quoted), or 4 (unquoted)
-            let value = caps
+            // Value is in group 2 (double-quoted), 3 (single-quoted), or 4 (unquoted/mixed).
+            // Strip concatenating quotes in unquoted/mixed tokens like `a=c""u` so they resolve.
+            let raw_val = caps
                 .get(2)
                 .or_else(|| caps.get(3))
                 .or_else(|| caps.get(4))
                 .map(|m| m.as_str())
                 .unwrap_or("");
-            env.insert(name.to_string(), value.to_string());
+            let value = if caps.get(4).is_some() {
+                crate::shared::shell_normalize::strip_quotes(raw_val)
+            } else {
+                raw_val.to_string()
+            };
+            env.insert(name.to_string(), value);
         }
     }
 
@@ -339,22 +348,27 @@ fn analyze_variable_resolution(
             continue;
         }
 
-        let resolved = resolve_variables(line, env);
-        if resolved == line {
+        // Resolve up to 2 passes for chained variables (`c="$a$b"; $c`) and strip
+        // concatenating quotes/backslashes so combined obfuscations like
+        // `_a=cu; _b=rl; $_a$_b -s ... | b"a"sh` cannot evade detection.
+        let resolved_once = resolve_variables(line, env);
+        if resolved_once == line {
             continue; // nothing was substituted
         }
+        let resolved = resolve_variables(&resolved_once, env);
+        let resolved_plain = crate::shared::shell_normalize::strip_quotes(&resolved);
 
-        // Check for download-and-execute pipe
+        // Check for download-and-execute pipe (on both resolved and quote-stripped views)
         if !found_exec
             && let Some((dl, exec)) = contains_dangerous_pipe(&resolved)
+                .or_else(|| contains_dangerous_pipe(&resolved_plain))
         {
             // Only flag if the original line didn't already have this pattern
-            let orig_lower = line.to_lowercase();
-            if !(orig_lower.contains(dl) && orig_lower.contains(exec)) {
+            if contains_dangerous_pipe(line).is_none() {
                 signals.push(Signal {
                     id: "SA-VAR-CONCAT-EXEC".to_string(),
                     category: SignalCategory::Pkgbuild,
-                    role: SignalRole::Capability,
+                    role: SignalRole::OverrideGate,
                     points: 85,
                     description: format!(
                         "variable concatenation resolves to '{}|{}' (line {})",
@@ -372,7 +386,7 @@ fn analyze_variable_resolution(
 
         // Check for dangerous command appearing after resolution
         if !found_cmd
-            && let Some(cmd) = contains_multi_var_dangerous_cmd(line, &resolved, env)
+            && let Some(cmd) = contains_multi_var_dangerous_cmd(line, &resolved_plain, env)
         {
             signals.push(Signal {
                 id: "SA-VAR-CONCAT-CMD".to_string(),
