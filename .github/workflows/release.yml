@@ -56,7 +56,7 @@ jobs:
           set -euo pipefail
           version="${GITHUB_REF_NAME:-${{ github.event.inputs.tag }}}"
           version="${version#v}"
-          archive="traur-${version}-x86_64.tar.gz"
+          archive="traur-v-${version}-x86_64.tar.gz"
 
           tar czf "$archive" \
             -C "$(pwd)/target/release" traur traur-hook \

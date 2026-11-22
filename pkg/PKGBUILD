@@ -1,41 +1,42 @@
-# Maintainer: Sohimaster
-pkgname=traur
+# Maintainer: mqf080-bit
+# Upstream: https://github.com/Sohimaster/traur
+pkgname=traur-v
 pkgver=0.6.3
 pkgrel=1
-pkgdesc='Trust scoring for AUR packages'
+pkgdesc='Trust scoring for AUR packages (traur-V hardened fork)'
 arch=('x86_64')
-url='https://github.com/Sohimaster/traur'
+url='https://github.com/mqf080-bit/traur-V'
 license=('MIT')
 depends=('git' 'pacman' 'gcc-libs' 'glibc' 'libssl.so' 'libcrypto.so')
-makedepends=('cargo' 'rust' 'openssl')
-source=("$pkgname-$pkgver.tar.gz::$url/archive/v$pkgver.tar.gz")
-sha256sums=('b8ef9a85872a4239f20cbcfba1bfd343e9c2a84a0015de0826bd9cea8f334c23')
+makedepends=('cargo' 'rust' 'openssl' 'git')
+provides=('traur')
+conflicts=('traur' 'traur-bin')
+source=("traur-V::git+$url.git")
+sha256sums=('SKIP')
 
 prepare() {
-    cd "$pkgname-$pkgver"
+    cd "traur-V"
     export RUSTUP_TOOLCHAIN=stable
     cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
 }
 
 build() {
-    cd "$pkgname-$pkgver"
+    cd "traur-V"
     export RUSTUP_TOOLCHAIN=stable
     export CARGO_TARGET_DIR=target
     cargo build --frozen --release
-    # cargo should already mark these executable; be explicit so a tarball or
-    # odd umask cannot produce non-runnable binaries (issue #3).
     chmod +x target/release/traur target/release/traur-hook
 }
 
 check() {
-    cd "$pkgname-$pkgver"
+    cd "traur-V"
     export RUSTUP_TOOLCHAIN=stable
     export CARGO_TARGET_DIR=target
     cargo test --frozen
 }
 
 package() {
-    cd "$pkgname-$pkgver"
+    cd "traur-V"
     install -Dm0755 target/release/traur "$pkgdir/usr/bin/traur"
     install -Dm0755 target/release/traur-hook "$pkgdir/usr/bin/traur-hook"
     install -Dm0644 hook/traur.hook "$pkgdir/usr/share/libalpm/hooks/traur.hook"

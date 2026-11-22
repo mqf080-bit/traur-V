@@ -1,6 +1,6 @@
 [Unit]
 Description=Scan installed AUR packages for security issues
-Documentation=https://github.com/Sohimaster/traur
+Documentation=https://github.com/mqf080-bit/traur-V
 After=network-online.target
 Wants=network-online.target
 
