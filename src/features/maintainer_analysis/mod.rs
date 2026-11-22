@@ -22,7 +22,7 @@ impl Feature for MaintainerAnalysis {
 
         // Single-package maintainer with new package
         if maintainer_pkgs.len() == 1 {
-            let age_days = (now - meta.first_submitted) / 86400;
+            let age_days = now.saturating_sub(meta.first_submitted) / 86400;
             if age_days < 30 {
                 signals.push(Signal {
                     id: "B-MAINTAINER-NEW".to_string(),
@@ -49,7 +49,7 @@ impl Feature for MaintainerAnalysis {
         }
 
         // Batch upload detection: 3+ packages created in the last 48 hours
-        let recent_cutoff = now - 48 * 3600;
+        let recent_cutoff = now.saturating_sub(48 * 3600);
         let recent_count = maintainer_pkgs
             .iter()
             .filter(|p| p.first_submitted >= recent_cutoff)
@@ -63,6 +63,38 @@ impl Feature for MaintainerAnalysis {
                 points: 45,
                 description: format!(
                     "Maintainer created {recent_count} packages in the last 48 hours"
+                ),
+                is_override_gate: false,
+                matched_line: None,
+            });
+        }
+
+        // Mass orphan adoption detection (Atomic Arch campaign signature):
+        // Burner accounts adopted multiple old orphaned packages (`submitter != maintainer`)
+        // and updated them within 48h while having fewer originally submitted packages.
+        let recent_adopted_count = maintainer_pkgs
+            .iter()
+            .filter(|p| {
+                p.submitter.is_some()
+                    && p.maintainer.is_some()
+                    && p.submitter != p.maintainer
+                    && p.last_modified >= recent_cutoff
+                    && now.saturating_sub(p.first_submitted) > 30 * 86400
+            })
+            .count();
+        let original_pkg_count = maintainer_pkgs
+            .iter()
+            .filter(|p| p.submitter.is_some() && p.submitter == p.maintainer)
+            .count();
+
+        if recent_adopted_count >= 3 && original_pkg_count < recent_adopted_count {
+            signals.push(Signal {
+                id: "B-MAINTAINER-MASS-ADOPT".to_string(),
+                category: SignalCategory::Behavioral,
+                role: SignalRole::Capability,
+                points: 55,
+                description: format!(
+                    "Maintainer updated {recent_adopted_count} adopted orphaned packages in the last 48h (mass orphan-adoption pattern)"
                 ),
                 is_override_gate: false,
                 matched_line: None,
@@ -119,7 +151,7 @@ mod tests {
             aur_comments: vec![],
             local_sources: vec![],
             source_path: None,
-            incomplete: vec![],
+            ..Default::default()
         };
         let ids: Vec<String> = MaintainerAnalysis.analyze(&ctx).iter().map(|s| s.id.clone()).collect();
         assert!(has(&ids, "B-MAINTAINER-NEW"));
@@ -142,7 +174,7 @@ mod tests {
             aur_comments: vec![],
             local_sources: vec![],
             source_path: None,
-            incomplete: vec![],
+            ..Default::default()
         };
         let ids: Vec<String> = MaintainerAnalysis.analyze(&ctx).iter().map(|s| s.id.clone()).collect();
         assert!(has(&ids, "B-MAINTAINER-SINGLE"));
@@ -169,7 +201,7 @@ mod tests {
             aur_comments: vec![],
             local_sources: vec![],
             source_path: None,
-            incomplete: vec![],
+            ..Default::default()
         };
         let ids: Vec<String> = MaintainerAnalysis.analyze(&ctx).iter().map(|s| s.id.clone()).collect();
         assert!(has(&ids, "B-MAINTAINER-BATCH"));

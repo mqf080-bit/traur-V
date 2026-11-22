@@ -19,7 +19,7 @@ pub fn scan_package(package_name: &str, json: bool, verbose: bool) -> Result<Tie
 
 /// Build a PackageContext by fetching all data needed for analysis.
 pub fn build_context(package_name: &str) -> Result<PackageContext, String> {
-    use crate::shared::{aur_comments, aur_git, aur_rpc, cache, github};
+    use crate::shared::{aur_comments, aur_git, aur_rpc, cache, github, local_scan, npm};
 
     let metadata = aur_rpc::fetch_package_info(package_name)?;
 
@@ -45,9 +45,17 @@ pub fn build_context(package_name: &str) -> Result<PackageContext, String> {
             None
         }
     };
-    let install_script_content = pkgbuild_content
+    let (install_script_content, loaded_install_names) = pkgbuild_content
         .as_deref()
-        .and_then(|content| aur_git::read_install_script(&repo_path, content));
+        .map(|content| aur_git::read_install_scripts_with_paths(&repo_path, content))
+        .unwrap_or_else(|| (None, std::collections::HashSet::new()));
+    let srcinfo_content = aur_git::read_srcinfo(&repo_path);
+    let repo_files = aur_git::collect_repo_files(&repo_path, &loaded_install_names);
+    let local_sources = pkgbuild_content
+        .as_deref()
+        .map(|content| local_scan::read_committed_local_sources(&repo_path, content))
+        .unwrap_or_default();
+
     let mut git_log = aur_git::read_git_log(&repo_path, 20);
 
     // Attach diff to the latest commit
@@ -80,20 +88,26 @@ pub fn build_context(package_name: &str) -> Result<PackageContext, String> {
     // Fetch recent AUR comments
     let aur_comments = aur_comments::fetch_recent_comments(package_base);
 
+    // Inspect referenced external npm/bun/yarn/pnpm packages (if any)
+    let npm_info = pkgbuild_content
+        .as_deref()
+        .and_then(|pb| npm::fetch_npm_info_from_sources(pb, install_script_content.as_deref()));
+
     Ok(PackageContext {
         name: package_name.to_string(),
         metadata: Some(metadata),
         pkgbuild_content,
         install_script_content,
         prior_pkgbuild_content,
+        srcinfo_content,
+        repo_files,
         git_log,
         maintainer_packages,
         github_stars,
         github_not_found,
         aur_comments,
-        // Local sources are only available when scanning a directory; a clone
-        // has not downloaded them yet.
-        local_sources: Vec::new(),
+        local_sources,
+        npm_info,
         source_path: Some(repo_path.clone()),
         incomplete,
     })
@@ -106,7 +120,7 @@ pub fn build_context_prefetched(
     metadata: crate::shared::models::AurPackage,
     maintainer_packages: Vec<crate::shared::models::AurPackage>,
 ) -> Result<PackageContext, String> {
-    use crate::shared::{aur_comments, aur_git, cache, github};
+    use crate::shared::{aur_comments, aur_git, cache, github, local_scan, npm};
 
     let package_base = metadata
         .package_base
@@ -126,9 +140,17 @@ pub fn build_context_prefetched(
             None
         }
     };
-    let install = pkgbuild
+    let (install, loaded_install_names) = pkgbuild
         .as_deref()
-        .and_then(|content| aur_git::read_install_script(&repo_path, content));
+        .map(|content| aur_git::read_install_scripts_with_paths(&repo_path, content))
+        .unwrap_or_else(|| (None, std::collections::HashSet::new()));
+    let srcinfo_content = aur_git::read_srcinfo(&repo_path);
+    let repo_files = aur_git::collect_repo_files(&repo_path, &loaded_install_names);
+    let local_sources = pkgbuild
+        .as_deref()
+        .map(|content| local_scan::read_committed_local_sources(&repo_path, content))
+        .unwrap_or_default();
+
     let mut log = aur_git::read_git_log(&repo_path, 20);
 
     if let Some(first) = log.first_mut() {
@@ -149,6 +171,9 @@ pub fn build_context_prefetched(
         .unwrap_or((None, false));
 
     let comments = aur_comments::fetch_recent_comments(package_base);
+    let npm_info = pkgbuild
+        .as_deref()
+        .and_then(|pb| npm::fetch_npm_info_from_sources(pb, install.as_deref()));
 
     Ok(PackageContext {
         name: package_name.to_string(),
@@ -156,34 +181,27 @@ pub fn build_context_prefetched(
         pkgbuild_content: pkgbuild,
         install_script_content: install,
         prior_pkgbuild_content: prior,
+        srcinfo_content,
+        repo_files,
         git_log: log,
         maintainer_packages,
         github_stars: gh_stars,
         github_not_found: gh_not_found,
         aur_comments: comments,
-        // A clone has not downloaded sources yet; absence is not "clean".
-        local_sources: Vec::new(),
+        local_sources,
+        npm_info,
         source_path: Some(repo_path.clone()),
         incomplete,
     })
 }
 
 /// Scan a local PKGBUILD string without network access.
+#[allow(dead_code)]
 pub fn scan_pkgbuild(name: &str, pkgbuild_content: &str) -> ScanResult {
     let ctx = PackageContext {
         name: name.to_string(),
-        metadata: None,
         pkgbuild_content: Some(pkgbuild_content.to_string()),
-        install_script_content: None,
-        prior_pkgbuild_content: None,
-        git_log: Vec::new(),
-        maintainer_packages: Vec::new(),
-        github_stars: None,
-        github_not_found: false,
-        aur_comments: vec![],
-        local_sources: Vec::new(),
-        source_path: None,
-        incomplete: Vec::new(),
+        ..Default::default()
     };
     run_analysis(&ctx)
 }
@@ -200,9 +218,9 @@ fn analyze_local_source(source: &crate::shared::local_scan::LocalSource) -> Vec<
 
     let mut signals = Vec::new();
     let content = &source.content;
+    let view = crate::shared::normalize::NormalizedView::new(content);
 
-    for pat in crate::shared::patterns::load_patterns("pkgbuild_analysis") {
-        let view = crate::shared::normalize::NormalizedView::new(content);
+    for pat in crate::features::pkgbuild_analysis::patterns::compiled_patterns() {
         if pat.regex.is_match(view.masked()) || pat.regex.is_match(view.plain()) {
             let mut signal = crate::shared::scoring::Signal::new(
                 &format!("LS-{}", pat.id),

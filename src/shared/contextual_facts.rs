@@ -36,6 +36,9 @@ const JS_INSTALL_SIGNALS: &[&str] = &[
 const JS_REMOTE_SIGNALS: &[&str] = &[
     "P-NPM-REMOTE-TARBALL",
     "P-NPM-ATOMIC-ARCH-NAMES",
+    "P-NPM-REPO-SPOOFED",
+    "P-NPM-CRITICAL-LIFECYCLE",
+    "P-NPM-SUSPICIOUS-PACKAGE",
     "G-DOWNLOAD-NODE",
 ];
 
@@ -94,18 +97,8 @@ mod tests {
     fn ctx(pkgbuild: &str) -> PackageContext {
         PackageContext {
             name: "test".into(),
-            metadata: None,
             pkgbuild_content: Some(pkgbuild.to_string()),
-            install_script_content: None,
-            prior_pkgbuild_content: None,
-            git_log: vec![],
-            maintainer_packages: vec![],
-            github_stars: None,
-            github_not_found: false,
-            aur_comments: vec![],
-            local_sources: vec![],
-            source_path: None,
-            incomplete: vec![],
+            ..Default::default()
         }
     }
 

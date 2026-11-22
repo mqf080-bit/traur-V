@@ -93,17 +93,84 @@ impl Feature for GitHistoryAnalysis {
             }
         }
 
-        // T-AUTHOR-CHANGE: different author between commits
+        // T-AUTHOR-CHANGE: different author identity between commits (email-first)
         if ctx.git_log.len() >= 2 {
-            let authors: Vec<&str> = ctx.git_log.iter().map(|c| c.author.as_str()).collect();
-            let unique: std::collections::HashSet<&&str> = authors.iter().collect();
-            if unique.len() > 1 {
+            let first = &ctx.git_log[0];
+            let has_different = ctx.git_log[1..].iter().any(|c| {
+                !crate::shared::shell_parse::same_git_identity(
+                    &first.author_email,
+                    &first.author,
+                    &c.author_email,
+                    &c.author,
+                )
+            });
+            if has_different {
                 signals.push(Signal {
                     id: "T-AUTHOR-CHANGE".to_string(),
                     category: SignalCategory::Temporal,
-                    role: SignalRole::Provenance,
+                    role: SignalRole::Fact,
                     points: 25,
                     description: "Git history shows multiple different authors".to_string(),
+                    is_override_gate: false,
+                    matched_line: None,
+                });
+            }
+        }
+
+        // T-SUSPICIOUS-UPDATE: fresh (<30d) update on an established (>90d) package
+        // pushed by an author never seen in prior commits.
+        if ctx.git_log.len() >= 2 {
+            let newest = &ctx.git_log[0];
+            let fresh = now.saturating_sub(newest.timestamp) <= 30 * 86400;
+            let prior_same = ctx.git_log[1..].iter().any(|c| {
+                crate::shared::shell_parse::same_git_identity(
+                    &newest.author_email,
+                    &newest.author,
+                    &c.author_email,
+                    &c.author,
+                )
+            });
+            let established = ctx
+                .metadata
+                .as_ref()
+                .map(|m| now.saturating_sub(m.first_submitted) > 90 * 86400)
+                .or_else(|| {
+                    ctx.git_log
+                        .last()
+                        .map(|c| now.saturating_sub(c.timestamp) > 90 * 86400)
+                })
+                .unwrap_or(false);
+            if fresh && !prior_same && established {
+                signals.push(Signal {
+                    id: "T-SUSPICIOUS-UPDATE".to_string(),
+                    category: SignalCategory::Temporal,
+                    role: SignalRole::Provenance,
+                    points: 35,
+                    description: format!(
+                        "Recent update on established package pushed by new git author ({})",
+                        newest.author
+                    ),
+                    is_override_gate: false,
+                    matched_line: None,
+                });
+            }
+        }
+
+        // T-SIGNATURE-REGRESSION: prior commits were GPG-verified (`%G? == "G"`)
+        // while the newest commit lost its verified signature.
+        if ctx.git_log.len() >= 2 {
+            let newest = &ctx.git_log[0];
+            let prior_signed = ctx.git_log[1..].iter().any(|c| c.is_signed_verified());
+            if prior_signed && !newest.is_signed_verified() {
+                signals.push(Signal {
+                    id: "T-SIGNATURE-REGRESSION".to_string(),
+                    category: SignalCategory::Temporal,
+                    role: SignalRole::Capability,
+                    points: 45,
+                    description: format!(
+                        "Latest commit lost the GPG signature present in prior history (author: {})",
+                        newest.author
+                    ),
                     is_override_gate: false,
                     matched_line: None,
                 });
@@ -128,6 +195,7 @@ mod tests {
             author: author.into(),
             timestamp: ts,
             diff: diff.map(|s| s.to_string()),
+            ..Default::default()
         }
     }
 
@@ -147,7 +215,7 @@ mod tests {
             aur_comments: vec![],
             local_sources: vec![],
             source_path: None,
-            incomplete: vec![],
+            ..Default::default()
         };
         let ids: Vec<String> = GitHistoryAnalysis.analyze(&ctx).iter().map(|s| s.id.clone()).collect();
         assert!(has(&ids, "T-SINGLE-COMMIT"));
@@ -172,7 +240,7 @@ mod tests {
             aur_comments: vec![],
             local_sources: vec![],
             source_path: None,
-            incomplete: vec![],
+            ..Default::default()
         };
         let ids: Vec<String> = GitHistoryAnalysis.analyze(&ctx).iter().map(|s| s.id.clone()).collect();
         assert!(has(&ids, "T-MALICIOUS-DIFF"));
@@ -197,7 +265,7 @@ mod tests {
             aur_comments: vec![],
             local_sources: vec![],
             source_path: None,
-            incomplete: vec![],
+            ..Default::default()
         };
         let ids: Vec<String> = GitHistoryAnalysis.analyze(&ctx).iter().map(|s| s.id.clone()).collect();
         assert!(has(&ids, "T-AUTHOR-CHANGE"));
@@ -222,7 +290,7 @@ mod tests {
             aur_comments: vec![],
             local_sources: vec![],
             source_path: None,
-            incomplete: vec![],
+            ..Default::default()
         };
         let ids: Vec<String> = GitHistoryAnalysis.analyze(&ctx).iter().map(|s| s.id.clone()).collect();
         assert!(!has(&ids, "T-MALICIOUS-DIFF"), "Should not flag when prior PKGBUILD already had network code");

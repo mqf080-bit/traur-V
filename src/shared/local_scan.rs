@@ -67,9 +67,18 @@ pub fn load_dir(name: &str, dir: &Path) -> Result<LoadedPackage, String> {
     // The `.install` script pacman will execute, resolved the way makepkg does.
     let mut skipped_sources = Vec::new();
     let install_script_content = resolve_install_script(&base_dir, &content);
+    let mut skip_repo_names = std::collections::HashSet::new();
+    if let Some(decl) = declared_install_path(&content) {
+        skip_repo_names.insert(decl);
+    }
+    skip_repo_names.insert("install".to_string());
 
     // Committed local sources: the execution channel that scored TRUSTED.
     let (local_sources, capped) = read_local_sources(&base_dir, &content, &mut skipped_sources);
+
+    // `.SRCINFO` and companion repo files (ELF binaries, patches, unreferenced scripts).
+    let srcinfo_content = crate::shared::aur_git::read_srcinfo(&base_dir);
+    let repo_files = crate::shared::aur_git::collect_repo_files(&base_dir, &skip_repo_names);
 
     let context = PackageContext {
         name: name.to_string(),
@@ -77,12 +86,15 @@ pub fn load_dir(name: &str, dir: &Path) -> Result<LoadedPackage, String> {
         pkgbuild_content: Some(content),
         install_script_content,
         prior_pkgbuild_content: None,
+        srcinfo_content,
+        repo_files,
         git_log: vec![],
         maintainer_packages: vec![],
         github_stars: None,
         github_not_found: false,
         aur_comments: vec![],
         local_sources,
+        npm_info: None,
         source_path: Some(base_dir),
         incomplete: vec![],
     };
@@ -188,6 +200,14 @@ fn expand_pkg_vars(value: &str, pkgbuild: &str) -> String {
         .replace("$pkgname", &pkgname)
         .replace("${pkgbase}", &pkgbase)
         .replace("$pkgbase", &pkgbase)
+}
+
+/// Read committed local `source=()` files inside `base_dir` (for AUR clones as well
+/// as local directory scans).
+pub fn read_committed_local_sources(base_dir: &Path, pkgbuild: &str) -> Vec<LocalSource> {
+    let mut skipped = Vec::new();
+    let (sources, _) = read_local_sources(base_dir, pkgbuild, &mut skipped);
+    sources
 }
 
 /// Read local (non-URL) `source=()` entries.

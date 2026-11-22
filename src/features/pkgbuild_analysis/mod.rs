@@ -58,6 +58,36 @@ fn mask_header_comments(content: &str) -> String {
     out
 }
 
+/// Pattern IDs that should ignore comments, declarative metadata (`optdepends`,
+/// `pkgdesc`, `depends`, etc.), and print-only `echo`/`printf`/`msg` lines to
+/// avoid false positives on user instructions and package descriptions.
+const CODE_ONLY_PATTERNS: &[&str] = &[
+    "P-SUDO-EXEC",
+    "P-SHADOW-READ",
+    "P-LD-SO-PRELOAD",
+    "P-MAKEPKG-HIJACK",
+    "P-MEMFD-EXEC",
+    "P-ONION-CODE",
+    "P-FILEHOST-CODE",
+    "P-ALT-REGISTRY",
+    "P-PIP-REMOTE-INSTALL",
+    "P-NPM-OBFUSCATED-EXEC",
+];
+
+fn strip_print_only_lines(content: &str) -> String {
+    content
+        .lines()
+        .map(|line| {
+            if crate::shared::shell_parse::is_print_only_line(line) {
+                ""
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 pub struct PkgbuildAnalysis;
 
 impl Feature for PkgbuildAnalysis {
@@ -76,13 +106,19 @@ impl Feature for PkgbuildAnalysis {
         // text is kept because quote *content* is data some patterns match
         // (e.g. Python code passed to `python3 -c '...'`).
         let normalized = crate::shared::shell_normalize::strip_quotes(&masked);
+        let view = crate::shared::normalize::NormalizedView::new(content);
+        let code_only = strip_print_only_lines(
+            &crate::shared::shell_parse::prepare_pkgbuild_for_matching(&masked),
+        );
+        let code_only_plain = crate::shared::shell_normalize::strip_quotes(&code_only);
         let compiled = patterns::compiled_patterns();
         let mut signals = Vec::new();
 
         for pat in compiled {
             let hit = if pat.id == "P-SYSTEMD-USER" {
-                let view = crate::shared::normalize::NormalizedView::new(content);
                 pat.regex.is_match(view.masked()) || pat.regex.is_match(view.plain())
+            } else if CODE_ONLY_PATTERNS.contains(&pat.id.as_str()) {
+                pat.regex.is_match(&code_only) || pat.regex.is_match(&code_only_plain)
             } else {
                 pat.regex.is_match(&masked) || pat.regex.is_match(&normalized)
             };
@@ -132,7 +168,7 @@ mod tests {
             aur_comments: vec![],
             local_sources: vec![],
             source_path: None,
-            incomplete: vec![],
+            ..Default::default()
         };
         PkgbuildAnalysis.analyze(&ctx).iter().map(|s| s.id.clone()).collect()
     }

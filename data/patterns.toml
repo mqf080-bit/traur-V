@@ -1806,3 +1806,131 @@ pattern = '(~/\.aws/credentials|~/\.aws/config|/home/[^/]+/\.aws/|~/\.docker/con
 points = 75
 description = "Access to cloud/service credential stores in an install script"
 override_gate = false
+
+# --- Hardened supply-chain, escalation, fileless, and C2 patterns ---
+
+[[pkgbuild_analysis]]
+id = "P-LD-SO-PRELOAD"
+pattern = '/etc/ld\.so\.preload'
+points = 85
+description = "System-wide /etc/ld.so.preload rootkit persistence"
+override_gate = true
+
+[[pkgbuild_analysis]]
+id = "P-SHADOW-READ"
+pattern = '/etc/(shadow|gshadow)\b'
+points = 80
+description = "Reading system password hash files (/etc/shadow)"
+override_gate = false
+
+[[pkgbuild_analysis]]
+id = "P-NPM-OBFUSCATED-EXEC"
+pattern = '''\b(node|bun)\s+(-e|--eval)\s+['"](require|eval|process\.mainModule|Bun\.spawn|child_process)'''
+points = 95
+description = "Node.js/Bun inline eval/require - potential supply-chain payload"
+override_gate = true
+
+[[pkgbuild_analysis]]
+id = "P-SUDO-EXEC"
+pattern = '(?m)(?:^\s*|[;&|]\s*|\$\(\s*)sudo\s+'
+points = 75
+description = "Invoking sudo during package build (privilege escalation; forbidden in makepkg)"
+override_gate = false
+
+[[pkgbuild_analysis]]
+id = "P-MAKEPKG-HIJACK"
+pattern = '(?m)^\s*(DLAGENTS|VCSCLIENTS|INTEGRITY_CHECK)\s*\+?='
+points = 85
+description = "Overriding makepkg internal DLAGENTS/VCSCLIENTS/INTEGRITY_CHECK variable"
+override_gate = true
+
+[[pkgbuild_analysis]]
+id = "P-MEMFD-EXEC"
+pattern = '\bmemfd_create\b|/proc/self/fd/\d+'
+points = 85
+description = "Fileless ELF execution via memfd_create / /proc/self/fd"
+override_gate = true
+
+[[pkgbuild_analysis]]
+id = "P-ONION-CODE"
+pattern = '\.onion[/:]'
+points = 75
+description = "Tor .onion address referenced in PKGBUILD body (C2 channel)"
+override_gate = false
+
+[[pkgbuild_analysis]]
+id = "P-FILEHOST-CODE"
+pattern = '(curl|wget)\s+[^;|&\n]*(temp\.sh|transfer\.sh|tmpfiles\.org|0x0\.st|bashupload\.com|catbox\.moe|gofile\.io|file\.io|anonfiles\.com)'
+points = 70
+description = "Downloading from ephemeral file host in build/package code"
+override_gate = false
+
+[[pkgbuild_analysis]]
+id = "P-ALT-REGISTRY"
+pattern = '(--registry[\s=]+https?://|npm_config_registry\s*=|--(extra-)?index-url[\s=]+https?://|PIP_INDEX_URL\s*=|UV_INDEX_URL\s*=)'
+points = 65
+description = "Custom package registry override (dependency confusion / rogue registry)"
+override_gate = false
+
+[[pkgbuild_analysis]]
+id = "P-PIP-REMOTE-INSTALL"
+pattern = '\b(pip3?|uv\s+pip)\s+install\s+[^\n]*(https?://|git\+)|\b(pipx|uvx)\s+run\s+'
+points = 60
+description = "Installing or executing remote Python package during build"
+override_gate = false
+
+[[install_script_analysis]]
+id = "P-INSTALL-PKG-MANAGER"
+pattern = '\b(npm|yarn|pnpm|bun)\s+(i|install|add|exec|dlx|run\s+(pre|post)?install)\b|\b(npx|bunx|pnpx|pipx|uvx)\s+|\b(pip3?|uv\s+pip|cargo|go|gem)\s+install\b'
+points = 90
+description = "Foreign package manager invoked in root .install script (Atomic Arch supply-chain vector)"
+override_gate = true
+
+[[install_script_analysis]]
+id = "P-INSTALL-NODE-EXEC"
+pattern = '\b(node|bun)\s+(-e|--eval)\s|\bdeno\s+eval\s'
+points = 85
+description = "Inline JS/TS code execution in root .install script"
+override_gate = true
+
+[[install_script_analysis]]
+id = "P-INSTALL-ONION"
+pattern = '\.onion[/:]'
+points = 85
+description = "Tor .onion address in .install script (C2 channel)"
+override_gate = true
+
+[[install_script_analysis]]
+id = "P-INSTALL-MEMFD"
+pattern = '\bmemfd_create\b|/proc/self/fd/\d+'
+points = 90
+description = "Fileless ELF execution in .install script"
+override_gate = true
+
+[[install_script_analysis]]
+id = "P-INSTALL-LD-SO-PRELOAD"
+pattern = '/etc/ld\.so\.preload'
+points = 90
+description = "Modifying /etc/ld.so.preload in root .install script"
+override_gate = true
+
+[[install_script_analysis]]
+id = "P-INSTALL-FILEHOST"
+pattern = '(curl|wget)\s+[^;|&\n]*(temp\.sh|transfer\.sh|tmpfiles\.org|0x0\.st|bashupload\.com|catbox\.moe|gofile\.io|file\.io|anonfiles\.com)'
+points = 80
+description = "Downloading from ephemeral file host in .install script"
+override_gate = false
+
+[[install_script_analysis]]
+id = "P-INSTALL-SHADOW-READ"
+pattern = '/etc/(shadow|gshadow)\b'
+points = 85
+description = "Reading system password hash files (/etc/shadow) from install script"
+override_gate = false
+
+[[install_script_analysis]]
+id = "P-INSTALL-SUID"
+pattern = 'chmod\s+(-\S+\s+)*[ugo]*\+s\s|chmod\s+(-\S+\s+)*[2-7][0-7]{3}\s'
+points = 80
+description = "Setting SUID/SGID bit in install script (privilege escalation)"
+override_gate = false

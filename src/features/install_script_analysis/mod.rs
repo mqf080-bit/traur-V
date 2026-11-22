@@ -43,20 +43,47 @@ impl Feature for InstallScriptAnalysis {
 
 impl InstallScriptAnalysis {
     fn scan(&self, content: &str) -> Vec<Signal> {
+        let prepared = crate::shared::shell_parse::prepare_script_for_matching(content);
+        let executable: String = prepared
+            .lines()
+            .map(|line| {
+                if crate::shared::shell_parse::is_print_only_line(line) {
+                    ""
+                } else {
+                    line
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let plain = crate::shared::shell_normalize::strip_quotes(&executable);
 
         let compiled = patterns::compiled_patterns();
         let mut signals = Vec::new();
 
         for pat in compiled {
-            if pat.regex.is_match(content) {
-                let matched_line = content
+            if pat.regex.is_match(&executable) || pat.regex.is_match(&plain) {
+                let matched_line = executable
                     .lines()
                     .find(|line| pat.regex.is_match(line))
+                    .or_else(|| {
+                        plain
+                            .lines()
+                            .zip(executable.lines())
+                            .find(|(pl, _)| pat.regex.is_match(pl))
+                            .map(|(_, orig)| orig)
+                    })
                     .map(|line| line.trim().to_string());
+                let role = if pat.override_gate {
+                    SignalRole::OverrideGate
+                } else if pat.id == "P-INSTALL-SUID" && is_only_chrome_sandbox_suid(&executable, &pat.regex) {
+                    SignalRole::Fact
+                } else {
+                    SignalRole::Capability
+                };
                 signals.push(Signal {
                     id: pat.id.clone(),
                     category: SignalCategory::Pkgbuild,
-                    role: SignalRole::Capability,
+                    role,
                     points: pat.points,
                     description: pat.description.clone(),
                     is_override_gate: pat.override_gate,
@@ -67,6 +94,26 @@ impl InstallScriptAnalysis {
 
         signals
     }
+}
+
+/// True when every line matching `P-INSTALL-SUID` only sets standard `4755`
+/// permissions on a Chromium/Electron `chrome-sandbox` or `msedge-sandbox`
+/// helper binary (standard packaging convention when user namespaces are disabled).
+fn is_only_chrome_sandbox_suid(content: &str, re: &regex::Regex) -> bool {
+    let mut saw_any = false;
+    for line in content.lines() {
+        if !re.is_match(line) {
+            continue;
+        }
+        saw_any = true;
+        let lower = line.to_ascii_lowercase();
+        let is_sandbox = lower.contains("4755")
+            && (lower.contains("chrome-sandbox") || lower.contains("msedge-sandbox"));
+        if !is_sandbox {
+            return false;
+        }
+    }
+    saw_any
 }
 
 #[cfg(test)]
@@ -87,7 +134,7 @@ mod tests {
             aur_comments: vec![],
             local_sources: vec![],
             source_path: None,
-            incomplete: vec![],
+            ..Default::default()
         };
         InstallScriptAnalysis.analyze(&ctx).iter().map(|s| s.id.clone()).collect()
     }

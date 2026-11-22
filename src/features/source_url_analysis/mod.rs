@@ -3,12 +3,7 @@ pub mod patterns;
 use crate::features::Feature;
 use crate::shared::models::PackageContext;
 use crate::shared::scoring::{Signal, SignalCategory, SignalRole};
-use regex::Regex;
-use std::sync::LazyLock;
-
-static SOURCE_ARRAY_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?ms)^source=\((.*?)\)").unwrap()
-});
+use crate::shared::shell_parse;
 
 pub struct SourceUrlAnalysis;
 
@@ -18,11 +13,14 @@ impl Feature for SourceUrlAnalysis {
             return Vec::new();
         };
 
-        // Only match against the source=() array, not comments or other code
-        let source_content = match SOURCE_ARRAY_RE.captures(content) {
-            Some(caps) => caps[1].to_string(),
-            None => return Vec::new(),
-        };
+        // Extract all `source=()`, `source_<arch>=()`, and `source+=()` entries using
+        // the stateful bash array parser (handles quotes with `)`, `#` comments, etc.).
+        let arrays = shell_parse::extract_bash_arrays(content, &["source"]);
+        let elements: Vec<String> = arrays.into_iter().flat_map(|a| a.elements).collect();
+        if elements.is_empty() {
+            return Vec::new();
+        }
+        let source_content = elements.join("\n");
 
         let compiled = patterns::compiled_patterns();
         let mut signals = Vec::new();
@@ -68,7 +66,7 @@ mod tests {
             aur_comments: vec![],
             local_sources: vec![],
             source_path: None,
-            incomplete: vec![],
+            ..Default::default()
         };
         SourceUrlAnalysis.analyze(&ctx).iter().map(|s| s.id.clone()).collect()
     }
@@ -165,7 +163,7 @@ mod tests {
             aur_comments: vec![],
             local_sources: vec![],
             source_path: None,
-            incomplete: vec![],
+            ..Default::default()
         };
         let ids: Vec<String> = SourceUrlAnalysis.analyze(&ctx).iter().map(|s| s.id.clone()).collect();
         assert!(!has(&ids, "P-PASTEBIN"), "Should not detect pastebin URL in comment");

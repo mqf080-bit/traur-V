@@ -71,7 +71,7 @@ mod tests {
             aur_comments: vec![],
             local_sources: vec![],
             source_path: None,
-            incomplete: vec![],
+            ..Default::default()
         };
         GtfobinsAnalysis.analyze(&ctx).iter().map(|s| s.id.clone()).collect()
     }
@@ -966,7 +966,7 @@ build() {
             aur_comments: vec![],
             local_sources: vec![],
             source_path: None,
-            incomplete: vec![],
+            ..Default::default()
         };
         GtfobinsAnalysis.analyze(&ctx).iter().map(|s| s.id.clone()).collect()
     }

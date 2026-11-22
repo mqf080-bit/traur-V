@@ -168,7 +168,7 @@ mod integration_tests {
             aur_comments: vec![],
             local_sources: vec![],
             source_path: None,
-            incomplete: vec![],
+            ..Default::default()
         }
     }
 

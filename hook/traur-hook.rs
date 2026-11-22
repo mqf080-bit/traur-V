@@ -124,13 +124,34 @@ fn main() {
         );
 
         // Show what the local clones do contain, without turning it into a tier.
-        let local = scan_local_clones(&to_scan);
+        let (local, local_malicious) = scan_local_clones(&to_scan);
         if !local.is_empty() {
             let _ = writeln!(tty);
             let _ = writeln!(tty, "  What could still be checked locally:");
             for result in &local {
                 output::write_text(&mut tty, result, false);
             }
+        }
+
+        // Approving an inconclusive scan never approves a known-bad package:
+        // if local analysis of a cached clone already triggered an override gate,
+        // hard-block immediately before offering any offline bypass prompt.
+        if !local_malicious.is_empty() {
+            let _ = writeln!(tty);
+            for (pkg, gate) in &local_malicious {
+                let _ = writeln!(
+                    tty,
+                    "{}",
+                    format!("traur: local clone of '{pkg}' triggered override gate {gate} — blocking transaction")
+                        .red()
+                        .bold()
+                );
+            }
+            let _ = writeln!(
+                tty,
+                "traur: use 'traur allow <package>' to whitelist, then retry"
+            );
+            std::process::exit(1);
         }
 
         let fingerprint = offline::fingerprint(&to_scan, "aur-unreachable");
@@ -397,14 +418,15 @@ fn main() {
 
 /// Scan local clones for packages whose metadata could not be fetched.
 ///
-/// Used only when the AUR is unreachable. The results are always `Unknown`:
-/// analysis without metadata cannot produce a verdict, and reporting
-/// `SUSPICIOUS` would slander a package nobody judged while `TRUSTED` would
-/// pass an unverified install.
-fn scan_local_clones(names: &[String]) -> Vec<ScanResult> {
+/// Used only when the AUR is unreachable. Results are rendered as `Unknown`
+/// because network metadata was missing, while any locally-triggered override
+/// gate is returned separately so offline approval can never bypass a known-bad
+/// package.
+fn scan_local_clones(names: &[String]) -> (Vec<ScanResult>, Vec<(String, String)>) {
     use traur::shared::cache;
 
     let mut out = Vec::new();
+    let mut malicious_gates = Vec::new();
     for name in names {
         let dir = cache::git_cache_dir().join(name);
         if !dir.is_dir() {
@@ -414,12 +436,6 @@ fn scan_local_clones(names: &[String]) -> Vec<ScanResult> {
             continue;
         };
         let mut result = coordinator::run_analysis(&loaded.context);
-        let carried: Vec<traur::shared::scoring::Signal> = result
-            .signals
-            .iter()
-            .filter(|s| s.is_override_gate)
-            .cloned()
-            .collect();
         let verdict = result.override_gate_fired.clone();
         result = traur::shared::scoring::compute_score_with_status(
             name,
@@ -427,16 +443,16 @@ fn scan_local_clones(names: &[String]) -> Vec<ScanResult> {
             ScanStatus::Incomplete,
             Some("AUR unreachable — network failure; scan incomplete".to_string()),
         );
-        // Surface a locally-detected override gate without turning it into a tier.
+        // Surface a locally-detected override gate and record it for hard-blocking.
         if let Some(gate) = verdict {
-            let _ = carried;
+            malicious_gates.push((name.clone(), gate.clone()));
             result.reason = Some(format!(
                 "AUR unreachable — network failure; scan incomplete. Local analysis flagged {gate}"
             ));
         }
         out.push(result);
     }
-    out
+    (out, malicious_gates)
 }
 
 /// Whether the user opted out of blocking when the AUR is unreachable.

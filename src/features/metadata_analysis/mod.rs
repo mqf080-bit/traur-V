@@ -143,7 +143,7 @@ mod tests {
             aur_comments: vec![],
             local_sources: vec![],
             source_path: None,
-            incomplete: vec![],
+            ..Default::default()
         };
         MetadataAnalysis.analyze(&ctx).iter().map(|s| s.id.clone()).collect()
     }

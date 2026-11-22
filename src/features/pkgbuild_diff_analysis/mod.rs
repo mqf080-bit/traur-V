@@ -18,6 +18,14 @@ static DEP_RE: LazyLock<Regex> =
 static URL_DOMAIN_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"https?://([^/\s'"]+)"#).unwrap());
 
+static INSTALL_DIRECTIVE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r##"(?m)^[ \t]*install[ \t]*=[ \t]*['"]?([^\s'"#]+)"##).unwrap()
+});
+
+static VALIDPGPKEYS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^\s*validpgpkeys\s*\+?=\s*\([^)]*[0-9A-Fa-f]{16,}").unwrap()
+});
+
 /// Loaded once: high-severity pkgbuild patterns (points >= 60) for diff detection.
 static HIGH_SEVERITY_PATTERNS: LazyLock<Vec<patterns::CompiledPattern>> = LazyLock::new(|| {
     patterns::load_patterns("pkgbuild_analysis")
@@ -40,11 +48,54 @@ impl Feature for PkgbuildDiffAnalysis {
 
         check_new_suspicious(new_content, old_content, &mut signals);
         check_new_dangerous_dep(new_content, old_content, &mut signals);
+        check_install_script_added(new_content, old_content, &mut signals);
+        check_pgp_removed(new_content, old_content, &mut signals);
         check_checksum_removed(new_content, old_content, &mut signals);
         check_source_domain_changed(new_content, old_content, &mut signals);
         check_major_rewrite(new_content, old_content, &mut signals);
 
         signals
+    }
+}
+
+/// Flag when the latest update introduces a new `.install` script directive not
+/// present in the prior PKGBUILD.
+fn check_install_script_added(new: &str, old: &str, signals: &mut Vec<Signal>) {
+    let old_clean = crate::shared::shell_parse::strip_comments_preserve_lines(old);
+    let new_clean = crate::shared::shell_parse::strip_comments_preserve_lines(new);
+    if !INSTALL_DIRECTIVE_RE.is_match(&old_clean)
+        && let Some(caps) = INSTALL_DIRECTIVE_RE.captures(&new_clean)
+    {
+        let file = &caps[1];
+        signals.push(Signal {
+            id: "T-DIFF-INSTALL-ADDED".to_string(),
+            category: SignalCategory::Temporal,
+            role: SignalRole::Capability,
+            points: 35,
+            description: format!(
+                "Latest update newly adds an .install script ({file}) not present in prior version"
+            ),
+            is_override_gate: false,
+            matched_line: Some(format!("install={file}")),
+        });
+    }
+}
+
+/// Flag when `validpgpkeys` verification was present in the prior PKGBUILD and
+/// removed in the latest update (signature stripping attack).
+fn check_pgp_removed(new: &str, old: &str, signals: &mut Vec<Signal>) {
+    let old_clean = crate::shared::shell_parse::strip_comments_preserve_lines(old);
+    let new_clean = crate::shared::shell_parse::strip_comments_preserve_lines(new);
+    if VALIDPGPKEYS_RE.is_match(&old_clean) && !VALIDPGPKEYS_RE.is_match(&new_clean) {
+        signals.push(Signal {
+            id: "T-DIFF-PGP-REMOVED".to_string(),
+            category: SignalCategory::Temporal,
+            role: SignalRole::Capability,
+            points: 45,
+            description: "validpgpkeys signature verification removed in latest update".to_string(),
+            is_override_gate: false,
+            matched_line: None,
+        });
     }
 }
 
@@ -275,7 +326,7 @@ mod tests {
             aur_comments: vec![],
             local_sources: vec![],
             source_path: None,
-            incomplete: vec![],
+            ..Default::default()
         };
         PkgbuildDiffAnalysis
             .analyze(&ctx)
@@ -299,7 +350,7 @@ mod tests {
             aur_comments: vec![],
             local_sources: vec![],
             source_path: None,
-            incomplete: vec![],
+            ..Default::default()
         };
         assert!(PkgbuildDiffAnalysis.analyze(&ctx).is_empty());
     }

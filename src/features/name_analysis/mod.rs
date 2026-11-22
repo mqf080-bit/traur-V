@@ -257,7 +257,7 @@ mod tests {
             aur_comments: vec![],
             local_sources: vec![],
             source_path: None,
-            incomplete: vec![],
+            ..Default::default()
         };
         NameAnalysis.analyze(&ctx).iter().map(|s| s.id.clone()).collect()
     }
@@ -289,7 +289,7 @@ mod tests {
             aur_comments: vec![],
             local_sources: vec![],
             source_path: None,
-            incomplete: vec![],
+            ..Default::default()
         };
         NameAnalysis.analyze(&ctx).iter().map(|s| s.id.clone()).collect()
     }

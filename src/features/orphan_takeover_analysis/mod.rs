@@ -1,7 +1,7 @@
 use crate::features::Feature;
 use crate::shared::models::PackageContext;
 use crate::shared::scoring::{Signal, SignalCategory, SignalRole};
-use std::collections::HashSet;
+use crate::shared::shell_parse;
 
 pub struct OrphanTakeoverAnalysis;
 
@@ -39,22 +39,27 @@ impl Feature for OrphanTakeoverAnalysis {
         });
 
         // Composite: orphan takeover pattern
-        // Requires: adopted + git author change + established package (>90 days)
+        // Requires: adopted + git author identity change (email-first) + established package (>90 days)
         if ctx.git_log.len() >= 2 && is_established(meta.first_submitted) {
-            let latest_author = ctx.git_log[0].author.as_str();
-            let prior_authors: HashSet<&str> = ctx.git_log[1..]
-                .iter()
-                .map(|c| c.author.as_str())
-                .collect();
+            let newest = &ctx.git_log[0];
+            let prior_same = ctx.git_log[1..].iter().any(|c| {
+                shell_parse::same_git_identity(
+                    &newest.author_email,
+                    &newest.author,
+                    &c.author_email,
+                    &c.author,
+                )
+            });
 
-            if !prior_authors.contains(latest_author) {
+            if !prior_same {
                 signals.push(Signal {
                     id: "B-ORPHAN-TAKEOVER".to_string(),
                     category: SignalCategory::Behavioral,
                     role: SignalRole::Provenance,
                     points: 50,
                     description: format!(
-                        "Adopted package with new git author ({latest_author}) — orphan takeover pattern"
+                        "Adopted package with new git author ({}) — orphan takeover pattern",
+                        newest.author
                     ),
                     is_override_gate: false,
                     matched_line: None,
@@ -105,7 +110,7 @@ mod tests {
         GitCommit {
             author: author.into(),
             timestamp: ts,
-            diff: None,
+            ..Default::default()
         }
     }
 
@@ -137,7 +142,7 @@ mod tests {
             aur_comments: vec![],
             local_sources: vec![],
             source_path: None,
-            incomplete: vec![],
+            ..Default::default()
         };
         assert!(signal_ids(&ctx).is_empty());
     }
@@ -158,7 +163,7 @@ mod tests {
             aur_comments: vec![],
             local_sources: vec![],
             source_path: None,
-            incomplete: vec![],
+            ..Default::default()
         };
         assert!(signal_ids(&ctx).is_empty());
     }
@@ -179,7 +184,7 @@ mod tests {
             aur_comments: vec![],
             local_sources: vec![],
             source_path: None,
-            incomplete: vec![],
+            ..Default::default()
         };
         let ids = signal_ids(&ctx);
         assert!(has(&ids, "B-SUBMITTER-CHANGED"));
@@ -205,7 +210,7 @@ mod tests {
             aur_comments: vec![],
             local_sources: vec![],
             source_path: None,
-            incomplete: vec![],
+            ..Default::default()
         };
         let ids = signal_ids(&ctx);
         assert!(has(&ids, "B-SUBMITTER-CHANGED"));
@@ -231,7 +236,7 @@ mod tests {
             aur_comments: vec![],
             local_sources: vec![],
             source_path: None,
-            incomplete: vec![],
+            ..Default::default()
         };
         let ids = signal_ids(&ctx);
         assert!(has(&ids, "B-SUBMITTER-CHANGED"));
@@ -257,7 +262,7 @@ mod tests {
             aur_comments: vec![],
             local_sources: vec![],
             source_path: None,
-            incomplete: vec![],
+            ..Default::default()
         };
         let ids = signal_ids(&ctx);
         assert!(has(&ids, "B-SUBMITTER-CHANGED"));

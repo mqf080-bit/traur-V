@@ -1,32 +1,33 @@
 use crate::features::Feature;
 use crate::shared::models::PackageContext;
 use crate::shared::scoring::{Signal, SignalCategory, SignalRole};
+use crate::shared::shell_parse;
 use regex::Regex;
+use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 static HAS_CHECKSUMS_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^(md5|sha1|sha224|sha256|sha384|sha512|b2)sums(_[a-zA-Z0-9_]+)?\s*=").unwrap()
+    Regex::new(r"(?m)^(md5|sha1|sha224|sha256|sha384|sha512|b2)sums(_[a-zA-Z0-9_]+)?\s*\+?=")
+        .unwrap()
 });
 
 static WEAK_CHECKSUMS_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^(md5|sha1)sums=").unwrap()
+    Regex::new(r"(?m)^(md5|sha1)sums(_[a-zA-Z0-9_]+)?\s*\+?=").unwrap()
 });
 
 static STRONG_CHECKSUMS_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^(sha(256|384|512)|b2)sums=").unwrap()
+    Regex::new(r"(?m)^(sha(256|384|512)|b2)sums(_[a-zA-Z0-9_]+)?\s*\+?=").unwrap()
 });
 
-static CHECKSUM_ARRAY_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?ms)^(md5|sha\d+|b2)sums=\((.*?)\)").unwrap()
-});
-
-static ENTRY_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"'([^']*)'").unwrap()
-});
-
-static TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"['"][^'"]*['"]|[^\s'")()]+"#).unwrap()
-});
+const CHECKSUM_BASES: &[&str] = &[
+    "md5sums",
+    "sha1sums",
+    "sha224sums",
+    "sha256sums",
+    "sha384sums",
+    "sha512sums",
+    "b2sums",
+];
 
 pub struct ChecksumAnalysis;
 
@@ -82,28 +83,34 @@ impl Feature for ChecksumAnalysis {
             });
         }
 
-        // Check source count vs checksum count mismatch (including arch-specific arrays)
-        'outer: for suffix in find_array_suffixes(content) {
-            let source_name = format!("source{suffix}");
-            let src_count = count_array_entries(content, &source_name);
-            if src_count > 0 {
-                for algo in &["md5sums", "sha256sums", "sha512sums", "b2sums"] {
+        // Check source count vs checksum count mismatch using stateful bash array
+        // parsing (handles `+=`, `{,.sig}`, quoted `)`, `#` comments, `"a"::"b"`).
+        let source_counts = aggregate_array_counts(content, &["source"]);
+        'outer: for (suffix, (src_count, src_dynamic)) in &source_counts {
+            if *src_dynamic || *src_count == 0 {
+                continue;
+            }
+            for algo in CHECKSUM_BASES {
+                let cksum_counts = aggregate_array_counts(content, &[algo]);
+                if let Some(&(cksum_count, cksum_dynamic)) = cksum_counts.get(suffix)
+                    && !cksum_dynamic
+                    && cksum_count > 0
+                    && cksum_count != *src_count
+                {
+                    let source_name = format!("source{suffix}");
                     let checksum_name = format!("{algo}{suffix}");
-                    let cksum_count = count_array_entries(content, &checksum_name);
-                    if cksum_count > 0 && cksum_count != src_count {
-                        signals.push(Signal {
-                            id: "P-CHECKSUM-MISMATCH".to_string(),
-                            category: SignalCategory::Pkgbuild,
-                            role: SignalRole::Fact,
-                            points: 25,
-                            description: format!(
-                                "checksum count mismatch: {source_name} has {src_count} entries but {checksum_name} has {cksum_count}"
-                            ),
-                            is_override_gate: false,
-                            matched_line: None,
-                        });
-                        break 'outer;
-                    }
+                    signals.push(Signal {
+                        id: "P-CHECKSUM-MISMATCH".to_string(),
+                        category: SignalCategory::Pkgbuild,
+                        role: SignalRole::Fact,
+                        points: 25,
+                        description: format!(
+                            "checksum count mismatch: {source_name} has {src_count} entries but {checksum_name} has {cksum_count}"
+                        ),
+                        is_override_gate: false,
+                        matched_line: None,
+                    });
+                    break 'outer;
                 }
             }
         }
@@ -112,25 +119,33 @@ impl Feature for ChecksumAnalysis {
     }
 }
 
+/// Aggregate element counts by architecture suffix (`""`, `"_x86_64"`, ...),
+/// respecting both `=` (replaces) and `+=` (appends) assignments.
+fn aggregate_array_counts(content: &str, base_names: &[&str]) -> BTreeMap<String, (usize, bool)> {
+    let mut map: BTreeMap<String, (usize, bool)> = BTreeMap::new();
+    for arr in shell_parse::extract_bash_arrays(content, base_names) {
+        if arr.is_append {
+            let entry = map.entry(arr.suffix).or_insert((0, false));
+            entry.0 += arr.elements.len();
+            entry.1 |= arr.has_dynamic;
+        } else {
+            map.insert(arr.suffix, (arr.elements.len(), arr.has_dynamic));
+        }
+    }
+    map
+}
+
 /// Check if the package has checksum arrays where ALL entries are 'SKIP'.
 fn has_all_skip_checksums(content: &str) -> bool {
+    let arrays = shell_parse::extract_bash_arrays(content, CHECKSUM_BASES);
     let mut found_any = false;
 
-    for caps in CHECKSUM_ARRAY_RE.captures_iter(content) {
-        let body = &caps[2];
-        let entries: Vec<&str> = ENTRY_RE
-            .captures_iter(body)
-            .map(|c| c.get(1).unwrap().as_str())
-            .collect();
-
-        if entries.is_empty() {
+    for arr in arrays {
+        if arr.elements.is_empty() {
             continue;
         }
-
         found_any = true;
-
-        // If any array has a non-SKIP entry, the package has real checksums
-        if entries.iter().any(|e| *e != "SKIP") {
+        if arr.elements.iter().any(|e| e != "SKIP") {
             return false;
         }
     }
@@ -138,118 +153,14 @@ fn has_all_skip_checksums(content: &str) -> bool {
     found_any
 }
 
-/// Find all source array suffixes (e.g. "", "_x86_64", "_i686").
-fn find_array_suffixes(content: &str) -> Vec<String> {
-    let re = Regex::new(r"(?m)^source(_[a-zA-Z0-9_]+)?\s*=\s*\(").unwrap();
-    re.captures_iter(content)
-        .map(|c| c.get(1).map_or(String::new(), |m| m.as_str().to_string()))
-        .collect()
-}
-
-static DYNAMIC_BASH_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\$\(|`|\$\{[^}]*\[@\]|\$\{[^}]*\[\*\]").unwrap()
-});
-
-/// Count entries in a bash array like source=(...) or sha256sums=(...)
-/// Returns 0 for arrays with dynamic bash constructs (command substitution,
-/// array expansion) since static token counting would be unreliable.
-fn count_array_entries(content: &str, array_name: &str) -> usize {
-    let pattern = format!(r"(?ms)^{array_name}\s*=\s*\((.*?)\)");
-    let re = Regex::new(&pattern).unwrap();
-    let Some(caps) = re.captures(content) else {
-        return 0;
-    };
-    let body = &caps[1];
-    if DYNAMIC_BASH_RE.is_match(body) {
-        return 0;
-    }
-    count_bash_array_words(body)
-}
-
-/// Strip `#` comments from an array body.
-///
-/// Multi-line arrays are routinely annotated (`'abc…'  # voxtype-baseline`),
-/// and counting those words inflated the entry count: `voxtype-bin` reported
-/// "source has 10 entries but sha256sums has 145" because every comment and
-/// blank line counted as an entry. A `#` only starts a comment at a word
-/// boundary, so `a#b` inside a value is preserved.
-fn strip_array_comments(body: &str) -> String {
-    let mut out = String::with_capacity(body.len());
-    for line in body.lines() {
-        let mut quote: Option<char> = None;
-        // `cut` indexes the char vector below, not the byte string: using
-        // `line.len()` sliced by bytes and panicked on non-ASCII input.
-        let bytes: Vec<char> = line.chars().collect();
-        let mut cut = bytes.len();
-        let mut i = 0;
-        while i < bytes.len() {
-            let c = bytes[i];
-            match quote {
-                Some(q) => {
-                    if c == q {
-                        quote = None;
-                    }
-                }
-                None => {
-                    if c == '\'' || c == '"' {
-                        quote = Some(c);
-                    } else if c == '#' {
-                        let prev = if i == 0 { ' ' } else { bytes[i - 1] };
-                        if prev.is_whitespace() || prev == '(' {
-                            cut = i;
-                            break;
-                        }
-                    }
-                }
-            }
-            i += 1;
-        }
-        out.extend(bytes[..cut].iter());
-        out.push('\n');
-    }
-    out
-}
-
-/// Count the words in a bash array body.
-///
-/// `TOKEN_RE` alone splits `"name"::"url"` (and `name::url`) into three
-/// tokens, which made packages using the `source=("$file"::"$url")` form
-/// report a bogus count mismatch. An `a::b` spec is a single entry, so
-/// adjacent tokens joined by `::` are merged before counting.
+#[cfg(test)]
 fn count_bash_array_words(body: &str) -> usize {
-    let body = strip_array_comments(body);
-    // A quoted segment, a `::` joiner (its own token when between quotes), or
-    // a bare word.
-    let joiner = "::";
-    let mut count = 0usize;
-    // Set when the previous token ended a word that the next one continues.
-    let mut continuing = false;
-
-    for m in TOKEN_RE.find_iter(&body) {
-        let token = m.as_str();
-
-        if token == joiner {
-            // `"a" :: "b"` - the entry continues, nothing counted yet.
-            continuing = true;
-            continue;
-        }
-
-        if token.ends_with(joiner) {
-            // `a::b` already whole, or `a::"b"` where the url is separate.
-            if !continuing {
-                count += 1;
-            }
-            continuing = true;
-            continue;
-        }
-
-        if !continuing {
-            count += 1;
-        }
-        continuing = false;
-    }
-
-    count
+    let wrapped = format!("source=({body})\n");
+    shell_parse::extract_bash_arrays(&wrapped, &["source"])
+        .into_iter()
+        .next()
+        .map(|a| a.elements.len())
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -270,7 +181,7 @@ mod tests {
             aur_comments: vec![],
             local_sources: vec![],
             source_path: None,
-            incomplete: vec![],
+            ..Default::default()
         };
         ChecksumAnalysis.analyze(&ctx).iter().map(|s| s.id.clone()).collect()
     }
@@ -333,7 +244,7 @@ mod tests {
             aur_comments: vec![],
             local_sources: vec![],
             source_path: None,
-            incomplete: vec![],
+            ..Default::default()
         };
         let signals = ChecksumAnalysis.analyze(&ctx);
         let mismatch = signals.iter().find(|s| s.id == "P-CHECKSUM-MISMATCH").unwrap();
@@ -390,7 +301,7 @@ mod tests {
             aur_comments: vec![],
             local_sources: vec![],
             source_path: None,
-            incomplete: vec![],
+            ..Default::default()
         };
         let signals = ChecksumAnalysis.analyze(&ctx);
         let mismatch_count = signals.iter().filter(|s| s.id == "P-CHECKSUM-MISMATCH").count();
@@ -437,7 +348,7 @@ mod word_count_tests {
             aur_comments: vec![],
             local_sources: vec![],
             source_path: None,
-            incomplete: vec![],
+            ..Default::default()
         };
         let ids: Vec<String> = ChecksumAnalysis.analyze(&ctx).iter().map(|s| s.id.clone()).collect();
         assert!(

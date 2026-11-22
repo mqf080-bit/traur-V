@@ -8,88 +8,148 @@
 # already executed build(). A payload in build() has run by then. Scanning here
 # happens before the build starts.
 #
-# Reported issues this handles:
-#  - only scan real build invocations, not yay's metadata/query passes, so we
-#    never corrupt the stdout yay parses (#19)
-#  - fall back to pkgname[0] when pkgbase is unset
-#  - read the verdict from --json so a failed scan is not treated as trusted
+# Security & compatibility invariants:
+#  - NEVER `source PKGBUILD` before traur scans it (a top-level payload in
+#    PKGBUILD would execute before scanning!). Package name is extracted purely
+#    statically from .SRCINFO, PKGBUILD text, or directory basename.
+#  - Pass pure metadata/query passes straight through so we never corrupt the
+#    stdout yay/paru parses (#19), while still scanning `--nobuild`/`-o` (which
+#    executes `prepare()`!).
+#  - Read the verdict from --json so a failed scan is never treated as trusted.
 
 set -o pipefail
 
+TRAUR_BIN="${TRAUR_BIN:-traur}"
+REAL_MAKEPKG="${TRAUR_REAL_MAKEPKG:-/usr/bin/makepkg}"
+
 if [[ -t 2 ]]; then
-    ALL_OFF="$(tput sgr0)"; BOLD="$(tput bold)"; GREEN="${BOLD}$(tput setaf 2)"; YELLOW="${BOLD}$(tput setaf 3)"
+    ALL_OFF="$(tput sgr0)"; BOLD="$(tput bold)"; GREEN="${BOLD}$(tput setaf 2)"; YELLOW="${BOLD}$(tput setaf 3)"; RED="${BOLD}$(tput setaf 1)"
 else
-    ALL_OFF=""; BOLD=""; GREEN=""; YELLOW=""
+    ALL_OFF=""; BOLD=""; GREEN=""; YELLOW=""; RED=""
 fi
 tmsg()  { printf '%s==>%s%s %s%s\n' "$GREEN"  "$ALL_OFF" "$BOLD" "$1" "$ALL_OFF" >&2; }
 twarn() { printf '%s==> WARNING:%s%s %s%s\n' "$YELLOW" "$ALL_OFF" "$BOLD" "$1" "$ALL_OFF" >&2; }
+terr()  { printf '%s==> ERROR:%s%s %s%s\n' "$RED" "$ALL_OFF" "$BOLD" "$1" "$ALL_OFF" >&2; }
 
-# Commands always passed straight through. Anything that queries the PKGBUILD
-# rather than building it must not be intercepted.
+# Commands always passed straight through. Metadata/query invocations must not
+# be intercepted or have their stdout disturbed. Note: `--nobuild`/`-o` is NOT
+# skipped because it executes `prepare()`.
 for arg in "$@"; do
     case "$arg" in
-        --printsrcinfo|--packagelist|--verifysource|--nobuild|-o|--allsource|-S|--source|--geninteg|-g)
-            exec /usr/bin/makepkg "$@";;
+        --printsrcinfo|--packagelist|--verifysource|--allsource|-S|--source|--geninteg|-g|--help|-h|--version|-V)
+            exec "$REAL_MAKEPKG" "$@";;
     esac
 done
 
-[[ -f PKGBUILD ]] || exec /usr/bin/makepkg "$@"
+[[ -f PKGBUILD ]] || exec "$REAL_MAKEPKG" "$@"
 
-# Only scan inside an AUR helper's build directory.
-yay_cache="${XDG_CACHE_HOME:-$HOME/.cache}/yay"
-paru_cache="${XDG_CACHE_HOME:-$HOME/.cache}/paru"
-case "$PWD/" in
-    "$yay_cache/"*|"$paru_cache/"*) ;;
-    *) exec /usr/bin/makepkg "$@";;
-esac
+# Only scan inside an AUR helper's build directory (unless overridden for testing).
+if [[ -z "${TRAUR_WRAPPER_FORCE_SCAN:-}" ]]; then
+    yay_cache="${XDG_CACHE_HOME:-$HOME/.cache}/yay"
+    paru_cache="${XDG_CACHE_HOME:-$HOME/.cache}/paru"
+    pikaur_cache="${XDG_CACHE_HOME:-$HOME/.cache}/pikaur"
+    trizen_cache="${XDG_CACHE_HOME:-$HOME/.cache}/trizen"
+    case "$PWD/" in
+        "$yay_cache/"*|"$paru_cache/"*|"$pikaur_cache/"*|"$trizen_cache/"*) ;;
+        *) exec "$REAL_MAKEPKG" "$@";;
+    esac
+fi
 
-# Resolve the package name the way makepkg does.
-pkgbase=$(bash -c 'source PKGBUILD >/dev/null 2>&1; printf "%s" "${pkgbase:-${pkgname[0]}}"' 2>/dev/null)
-[[ -n "$pkgbase" ]] || exec /usr/bin/makepkg "$@"
+# Extract package name PURELY STATICALLY — NEVER `source PKGBUILD` before scanning!
+resolve_pkgbase_static() {
+    local name=""
+    if [[ -f .SRCINFO ]]; then
+        name=$(sed -nE 's/^[[:space:]]*pkgbase[[:space:]]*=[[:space:]]*([^[:space:]#]+).*/\1/p' .SRCINFO | head -1)
+        if [[ -z "$name" ]]; then
+            name=$(sed -nE 's/^[[:space:]]*pkgname[[:space:]]*=[[:space:]]*([^[:space:]#]+).*/\1/p' .SRCINFO | head -1)
+        fi
+    fi
+    if [[ -z "$name" ]]; then
+        name=$(sed -nE "s/^[[:space:]]*pkgbase[[:space:]]*=[[:space:]]*['\"]?([A-Za-z0-9@._+-]+)['\"]?.*/\1/p" PKGBUILD | head -1)
+    fi
+    if [[ -z "$name" ]]; then
+        name=$(sed -nE "s/^[[:space:]]*pkgname[[:space:]]*=[[:space:]]*\(?[[:space:]]*['\"]?([A-Za-z0-9@._+-]+)['\"]?.*/\1/p" PKGBUILD | head -1)
+    fi
+    if [[ -z "$name" ]]; then
+        name=$(basename "$PWD")
+    fi
+    printf '%s' "$name"
+}
 
-tmsg "traur: scanning $pkgbase..."
-# Scan the whole directory once: the PKGBUILD alone misses the .install script
-# pacman will run and any committed source=() file that build() can source.
-# One scan only: a second invocation would repeat the work and the prompt.
-# stdout from traur stays captured so yay's own parsing is never disturbed.
-scan_json=$(traur scan --dir "$PWD" --json 2>/dev/null)
-# Render the report from the same JSON so the summary and the decision cannot
-# disagree.
+pkgbase=$(resolve_pkgbase_static)
+[[ -n "$pkgbase" ]] || pkgbase="local"
+
+tmsg "traur: scanning $pkgbase before build..."
+# Scan the whole directory once: PKGBUILD, .install, committed source=() files,
+# companion scripts/patches, ELF binaries, and .SRCINFO consistency.
+# stdout from traur stays captured so yay/paru parsing is never disturbed.
+scan_json=$("$TRAUR_BIN" scan --dir "$PWD" --json 2>/dev/null)
+
 tier=$(printf '%s\n' "$scan_json" | sed -n 's/.*"tier"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
 score=$(printf '%s\n' "$scan_json" | sed -n 's/.*"score"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' | head -1)
 reason=$(printf '%s\n' "$scan_json" | sed -n 's/.*"reason"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
+gate=$(printf '%s\n' "$scan_json" | sed -n 's/.*"override_gate_fired"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
+
 tmsg "traur: $pkgbase — ${tier:-no verdict} (trust: ${score:-?}/100)"
+if [[ -n "$gate" ]]; then
+    terr "Override gate fired: $gate"
+fi
+
+# When flagged (non-Trusted), print the human-readable breakdown to stderr so
+# the user can see WHY before answering the prompt.
+if [[ "$tier" != "Trusted" && -n "$tier" ]]; then
+    "$TRAUR_BIN" scan --dir "$PWD" >/dev/null || true
+fi
+
+prompt_tty() {
+    local prompt="$1"
+    if [[ -n "${TRAUR_WRAPPER_NONINTERACTIVE:-}" || ! -r /dev/tty || ! -w /dev/tty ]]; then
+        return 1
+    fi
+    printf '%s' "$prompt" >/dev/tty
+    IFS= read -r reply < /dev/tty || return 1
+    return 0
+}
 
 case "$tier" in
     Trusted)
-        exec /usr/bin/makepkg "$@";;
+        exec "$REAL_MAKEPKG" "$@";;
     Ok|Sketchy)
-        printf '%s==>%s %s is %s. Continue? [Y/n]%s ' "$YELLOW" "$ALL_OFF" "$pkgbase" "$tier" "$ALL_OFF" >/dev/tty
-        read -r reply < /dev/tty
-        [[ "$reply" =~ ^[Nn]$ ]] && { tmsg "aborted"; exit 1; }
+        if prompt_tty "${YELLOW}==>${ALL_OFF} ${pkgbase} is ${tier}. Continue? [Y/n] "; then
+            [[ "$reply" =~ ^[Nn]$ ]] && { tmsg "aborted"; exit 1; }
+        else
+            twarn "non-interactive session; aborting ${tier} build of $pkgbase"
+            exit 1
+        fi
         ;;
     Suspicious|Malicious)
-        twarn "$pkgbase is $tier"
-        printf '%s==> WARNING:%s Continue anyway? [y/N]%s ' "$YELLOW" "$ALL_OFF" "$ALL_OFF" >/dev/tty
-        read -r reply < /dev/tty
-        [[ "$reply" =~ ^[Yy]$ ]] || { tmsg "aborted"; exit 1; }
+        terr "$pkgbase is $tier — blocking build!"
+        if prompt_tty "${YELLOW}==> WARNING:${ALL_OFF} Continue anyway? [y/N] "; then
+            [[ "$reply" =~ ^[Yy]$ ]] || { tmsg "aborted"; exit 1; }
+        else
+            tmsg "aborted"
+            exit 1
+        fi
         ;;
     Unknown)
-        # The scan could not conclude: this is not a verdict in either
-        # direction. Say why, and do not imply the package is suspicious.
         twarn "traur could not conclude for $pkgbase${reason:+: $reason}"
-        printf '%s==>%s This is not a verdict; the package was neither verified nor found suspicious.%s\n' \
-            "$YELLOW" "$ALL_OFF" "$ALL_OFF" >/dev/tty
-        printf '%s==> WARNING:%s Continue without a verdict? [y/N]%s ' "$YELLOW" "$ALL_OFF" "$ALL_OFF" >/dev/tty
-        read -r reply < /dev/tty
-        [[ "$reply" =~ ^[Yy]$ ]] || { tmsg "aborted"; exit 1; }
+        twarn "This is not a verdict; the package was neither verified nor found suspicious."
+        if prompt_tty "${YELLOW}==> WARNING:${ALL_OFF} Continue without a verdict? [y/N] "; then
+            [[ "$reply" =~ ^[Yy]$ ]] || { tmsg "aborted"; exit 1; }
+        else
+            tmsg "aborted"
+            exit 1
+        fi
         ;;
     *)
         twarn "traur could not determine a verdict for $pkgbase"
-        printf '%s==> WARNING:%s Continue without a scan? [y/N]%s ' "$YELLOW" "$ALL_OFF" "$ALL_OFF" >/dev/tty
-        read -r reply < /dev/tty
-        [[ "$reply" =~ ^[Yy]$ ]] || { tmsg "aborted"; exit 1; }
+        if prompt_tty "${YELLOW}==> WARNING:${ALL_OFF} Continue without a scan? [y/N] "; then
+            [[ "$reply" =~ ^[Yy]$ ]] || { tmsg "aborted"; exit 1; }
+        else
+            tmsg "aborted"
+            exit 1
+        fi
         ;;
 esac
 
-exec /usr/bin/makepkg "$@"
+exec "$REAL_MAKEPKG" "$@"

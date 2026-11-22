@@ -10,10 +10,12 @@ pub mod maintainer_analysis;
 pub mod malicious_list;
 pub mod metadata_analysis;
 pub mod name_analysis;
+pub mod npm_analysis;
 pub mod orphan_takeover_analysis;
 pub mod pkgbuild_analysis;
 pub mod pkgbuild_diff_analysis;
 pub mod pipe_chain_analysis;
+pub mod repo_files_analysis;
 pub mod shell_analysis;
 pub mod source_url_analysis;
 
@@ -31,6 +33,8 @@ pub fn all_features() -> Vec<Box<dyn Feature>> {
     vec![
         Box::new(pkgbuild_analysis::PkgbuildAnalysis),
         Box::new(install_script_analysis::InstallScriptAnalysis),
+        Box::new(repo_files_analysis::RepoFilesAnalysis),
+        Box::new(npm_analysis::NpmAnalysis),
         Box::new(source_url_analysis::SourceUrlAnalysis),
         Box::new(checksum_analysis::ChecksumAnalysis),
         Box::new(metadata_analysis::MetadataAnalysis),

@@ -104,6 +104,29 @@ static CHMOD_EXEC_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"chmod\s+\+x\s").unwrap()
 });
 
+/// Brace-expansion command obfuscation: `{curl,-s,http://...}`, `{wget,-qO-,...}`, `{bash,-c,...}`.
+static BRACE_EXEC_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)(?:^|[;&|(\s])\{(curl|wget|bash|sh|nc|ncat|python[23]?|perl|ruby|base64),[^}\n]+\}")
+        .unwrap()
+});
+
+/// Glob/wildcard obfuscated binary execution: `/bin/c?rl`, `/usr/bin/b*sh`, `/???/c??l`.
+static GLOB_EXEC_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)(?:^\s*|[;&|(\s])/(?:usr/)?(?:s?bin|\?{3})/[^\s;|&]*[\?\*\[]")
+        .unwrap()
+});
+
+/// Start of a PKGBUILD shell function definition.
+static FUNC_START_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:function\s+)?[A-Za-z_][A-Za-z0-9_.-]*\s*\(\s*\)\s*\{").unwrap()
+});
+
+/// Dangerous top-level command substitution executed on `source PKGBUILD` (before build()).
+static TOPLEVEL_DANGEROUS_CMDSUB_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:\$\(|`)\s*(?:curl|wget|python[23]?|perl|ruby|node|bun|nc|ncat|socat|base64|bash|sh)\b")
+        .unwrap()
+});
+
 // --- Feature ---
 
 pub struct ShellAnalysis;
@@ -113,21 +136,32 @@ impl Feature for ShellAnalysis {
         let mut signals = Vec::new();
 
         if let Some(ref content) = ctx.pkgbuild_content {
-            signals.extend(analyze_content(content, "", ""));
+            signals.extend(analyze_content(content, "", "", true));
         }
         if let Some(ref content) = ctx.install_script_content {
-            signals.extend(analyze_content(content, "IS-", "(in install script)"));
+            signals.extend(analyze_content(content, "IS-", "(in install script)", false));
         }
 
         signals
     }
 }
 
-fn analyze_content(content: &str, id_prefix: &str, desc_suffix: &str) -> Vec<Signal> {
+fn analyze_content(
+    content: &str,
+    id_prefix: &str,
+    desc_suffix: &str,
+    is_pkgbuild: bool,
+) -> Vec<Signal> {
     let env = build_var_env(content);
+    let no_comments = crate::shared::shell_parse::strip_comments_preserve_lines(content);
     let mut signals = Vec::new();
+    signals.extend(analyze_trojan_unicode(content));
     signals.extend(analyze_variable_resolution(content, &env));
     signals.extend(analyze_quote_split_exec(content));
+    signals.extend(analyze_brace_and_glob_exec(&no_comments));
+    if is_pkgbuild {
+        signals.extend(analyze_toplevel_exec(&no_comments));
+    }
     signals.extend(analyze_indirect_execution(content, &env));
     signals.extend(analyze_charbychar_construction(content));
     signals.extend(analyze_data_blobs(content));
@@ -595,6 +629,129 @@ fn shannon_entropy(s: &str) -> f64 {
         .sum()
 }
 
+/// Detect bash brace-expansion (`{curl,-s,http://...}`) and wildcard-path
+/// (`/bin/c?rl`, `/usr/bin/b*sh`) obfuscated command execution.
+fn analyze_brace_and_glob_exec(content: &str) -> Vec<Signal> {
+    let mut signals = Vec::new();
+    for (i, line) in content.lines().enumerate() {
+        if signals.iter().all(|s: &Signal| s.id != "SA-BRACE-EXEC")
+            && BRACE_EXEC_RE.is_match(line)
+        {
+            signals.push(Signal {
+                id: "SA-BRACE-EXEC".to_string(),
+                category: SignalCategory::Pkgbuild,
+                role: SignalRole::Capability,
+                points: 80,
+                description: format!(
+                    "brace-expansion obfuscated command execution (line {})",
+                    i + 1
+                ),
+                is_override_gate: false,
+                matched_line: Some(line.trim().to_string()),
+            });
+        }
+        if signals.iter().all(|s: &Signal| s.id != "SA-GLOB-EXEC")
+            && GLOB_EXEC_RE.is_match(line)
+        {
+            signals.push(Signal {
+                id: "SA-GLOB-EXEC".to_string(),
+                category: SignalCategory::Pkgbuild,
+                role: SignalRole::Capability,
+                points: 80,
+                description: format!(
+                    "wildcard/glob obfuscated binary execution (line {})",
+                    i + 1
+                ),
+                is_override_gate: false,
+                matched_line: Some(line.trim().to_string()),
+            });
+        }
+    }
+    signals
+}
+
+/// Detect Trojan Source Unicode Bidi override characters (U+202A-U+202E,
+/// U+2066-U+2069) and bare mid-line carriage-return (`\r`) terminal spoofing.
+fn analyze_trojan_unicode(raw_content: &str) -> Vec<Signal> {
+    for (i, raw_line) in raw_content.split('\n').enumerate() {
+        let without_crlf = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if without_crlf.contains('\r') {
+            return vec![Signal {
+                id: "SA-TROJAN-UNICODE".to_string(),
+                category: SignalCategory::Pkgbuild,
+                role: SignalRole::OverrideGate,
+                points: 85,
+                description: format!(
+                    "bare carriage return (\\r) terminal spoofing detected on line {}",
+                    i + 1
+                ),
+                is_override_gate: true,
+                matched_line: Some(without_crlf.replace('\r', "<CR>").trim().to_string()),
+            }];
+        }
+        if without_crlf.chars().any(|c| {
+            matches!(
+                c,
+                '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            )
+        }) {
+            return vec![Signal {
+                id: "SA-TROJAN-UNICODE".to_string(),
+                category: SignalCategory::Pkgbuild,
+                role: SignalRole::OverrideGate,
+                points: 85,
+                description: format!(
+                    "Trojan Source Unicode Bidi control character detected on line {}",
+                    i + 1
+                ),
+                is_override_gate: true,
+                matched_line: Some(without_crlf.trim().to_string()),
+            }];
+        }
+    }
+    Vec::new()
+}
+
+/// Detect dangerous command substitution (`$(curl ...)`, `$(python3 ...)`, etc.)
+/// executed at PKGBUILD top level (outside any function body — runs on `source`
+/// BEFORE `build()`).
+fn analyze_toplevel_exec(content: &str) -> Vec<Signal> {
+    let mut brace_depth: i32 = 0;
+    for (i, line) in content.lines().enumerate() {
+        let trimmed = line.trim();
+        if brace_depth == 0 && FUNC_START_RE.is_match(trimmed) {
+            brace_depth = 1;
+            continue;
+        }
+        if brace_depth > 0 {
+            for c in trimmed.chars() {
+                match c {
+                    '{' => brace_depth += 1,
+                    '}' => brace_depth = (brace_depth - 1).max(0),
+                    _ => {}
+                }
+            }
+            continue;
+        }
+
+        if TOPLEVEL_DANGEROUS_CMDSUB_RE.is_match(trimmed) {
+            return vec![Signal {
+                id: "SA-TOPLEVEL-EXEC".to_string(),
+                category: SignalCategory::Pkgbuild,
+                role: SignalRole::Capability,
+                points: 75,
+                description: format!(
+                    "top-level command substitution executes network/interpreter command on source (line {})",
+                    i + 1
+                ),
+                is_override_gate: false,
+                matched_line: Some(trimmed.to_string()),
+            }];
+        }
+    }
+    Vec::new()
+}
+
 /// Detect download + chmod +x without any compilation step.
 fn analyze_binary_download(content: &str) -> Vec<Signal> {
     let has_download = DOWNLOAD_TO_FILE_RE.is_match(content);
@@ -644,7 +801,7 @@ mod tests {
             aur_comments: vec![],
             local_sources: vec![],
             source_path: None,
-            incomplete: vec![],
+            ..Default::default()
         };
         ShellAnalysis.analyze(&ctx).iter().map(|s| s.id.clone()).collect()
     }
@@ -958,7 +1115,7 @@ package() {
             aur_comments: vec![],
             local_sources: vec![],
             source_path: None,
-            incomplete: vec![],
+            ..Default::default()
         };
         ShellAnalysis.analyze(&ctx).iter().map(|s| s.id.clone()).collect()
     }
