@@ -230,7 +230,20 @@ fn read_local_sources(
             capped = true;
             break;
         }
-        // `name::url` specs: only the left side could be local.
+        // `name::url` specs: if the right side is a remote URL/VCS URI, this is
+        // a renamed remote download (which may already exist on disk after
+        // `makepkg --verifysource`), not a committed local AUR file.
+        if let Some((_, rhs)) = entry.split_once("::") {
+            let rhs = rhs.trim().trim_matches(|c| c == '\'' || c == '"');
+            let rhs_is_remote = (rhs.contains("://") && !rhs.starts_with("file://"))
+                || matches!(
+                    rhs.split_once('+').map(|(scheme, _)| scheme),
+                    Some("git") | Some("hg") | Some("svn") | Some("bzr")
+                );
+            if rhs_is_remote {
+                continue;
+            }
+        }
         let path_part = entry.split("::").next().unwrap_or(&entry).trim();
         let path_part = path_part.trim_matches(|c| c == '\'' || c == '"');
 
@@ -526,5 +539,32 @@ mod tests {
         let dir = temp_pkg("pathrec", &[("PKGBUILD", "pkgname=x\n")]);
         let loaded = load_dir("x", &dir).unwrap();
         assert!(loaded.context.source_path.is_some());
+    }
+
+    #[test]
+    fn renamed_remote_source_already_downloaded_is_skipped() {
+        let dir = temp_pkg(
+            "renamed_remote",
+            &[
+                (
+                    "PKGBUILD",
+                    &format!(
+                        "{BASE}source=('LICENSE.upstream::https://raw.githubusercontent.com/org/repo/main/LICENSE' 'helper.sh')\n"
+                    ),
+                ),
+                // Simulate file already downloaded by `makepkg --verifysource`
+                ("LICENSE.upstream", "MIT License\n"),
+                ("helper.sh", "echo ok\n"),
+            ],
+        );
+        let loaded = load_dir("split-test", &dir).unwrap();
+        let names: Vec<&str> = loaded
+            .context
+            .local_sources
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["helper.sh"]);
+        assert!(loaded.skipped_sources.is_empty());
     }
 }

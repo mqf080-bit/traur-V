@@ -106,8 +106,13 @@ prompt_tty() {
     if [[ -n "${TRAUR_WRAPPER_NONINTERACTIVE:-}" || ! -r /dev/tty || ! -w /dev/tty ]]; then
         return 1
     fi
+    # Drain any stale buffered keystrokes (e.g. stray arrow keys pressed during
+    # a prior package's build) so they don't corrupt the next [y/N] response.
+    while IFS= read -r -t 0.01 -n 1 _ < /dev/tty 2>/dev/null; do :; done
     printf '%s' "$prompt" >/dev/tty
     IFS= read -r reply < /dev/tty || return 1
+    reply="${reply#"${reply%%[![:space:]]*}"}"
+    reply="${reply%"${reply##*[![:space:]]}"}"
     return 0
 }
 
@@ -116,7 +121,7 @@ case "$tier" in
         exec "$REAL_MAKEPKG" "$@";;
     Ok|Sketchy)
         if prompt_tty "${YELLOW}==>${ALL_OFF} ${pkgbase} is ${tier}. Continue? [Y/n] "; then
-            [[ "$reply" =~ ^[Nn]$ ]] && { tmsg "aborted"; exit 1; }
+            [[ "$reply" =~ ^[Nn]([Oo])?$ ]] && { tmsg "aborted"; exit 1; }
         else
             twarn "non-interactive session; aborting ${tier} build of $pkgbase"
             exit 1
@@ -125,7 +130,7 @@ case "$tier" in
     Suspicious|Malicious)
         terr "$pkgbase is $tier — blocking build!"
         if prompt_tty "${YELLOW}==> WARNING:${ALL_OFF} Continue anyway? [y/N] "; then
-            [[ "$reply" =~ ^[Yy]$ ]] || { tmsg "aborted"; exit 1; }
+            [[ "$reply" =~ ^[Yy]([Ee][Ss])?$ ]] || { tmsg "aborted"; exit 1; }
         else
             tmsg "aborted"
             exit 1
@@ -135,7 +140,7 @@ case "$tier" in
         twarn "traur could not conclude for $pkgbase${reason:+: $reason}"
         twarn "This is not a verdict; the package was neither verified nor found suspicious."
         if prompt_tty "${YELLOW}==> WARNING:${ALL_OFF} Continue without a verdict? [y/N] "; then
-            [[ "$reply" =~ ^[Yy]$ ]] || { tmsg "aborted"; exit 1; }
+            [[ "$reply" =~ ^[Yy]([Ee][Ss])?$ ]] || { tmsg "aborted"; exit 1; }
         else
             tmsg "aborted"
             exit 1
@@ -144,7 +149,7 @@ case "$tier" in
     *)
         twarn "traur could not determine a verdict for $pkgbase"
         if prompt_tty "${YELLOW}==> WARNING:${ALL_OFF} Continue without a scan? [y/N] "; then
-            [[ "$reply" =~ ^[Yy]$ ]] || { tmsg "aborted"; exit 1; }
+            [[ "$reply" =~ ^[Yy]([Ee][Ss])?$ ]] || { tmsg "aborted"; exit 1; }
         else
             tmsg "aborted"
             exit 1

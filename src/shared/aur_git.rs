@@ -228,11 +228,34 @@ pub fn read_install_scripts_with_paths(
 /// Always checks Linux ELF magic (`\x7fELF`) on every regular file (catching
 /// committed binaries like the July 2026 `openconnect-sso` `validator` payload)
 /// and loads bounded UTF-8 text for inspectable scripts, patches, and shebang files.
+///
+/// When `repo_path` is a Git repository (e.g., an AUR helper cache like
+/// `~/.cache/yay/<pkg>` or a `traur` clone), only Git-tracked files are
+/// inspected so untracked `makepkg` build artifacts (`src/`, `pkg/`, downloaded
+/// upstream binaries/AppImages/tarballs, bare `-git` clones, `*.pkg.tar.*`)
+/// never cause false positives during a second `makepkg -e` pass after
+/// `makepkg -o` extraction — while a malicious ELF committed anywhere in the
+/// repo (even under `src/`) is still caught.
 pub fn collect_repo_files(repo_path: &Path, skip_names: &HashSet<String>) -> Vec<RepoFile> {
     let Ok(canonical_root) = repo_path.canonicalize() else {
         return Vec::new();
     };
     let mut files = Vec::new();
+
+    if canonical_root.join(".git").exists()
+        && let Some(tracked) = git_tracked_files(&canonical_root)
+        && !tracked.is_empty()
+    {
+        for rel in tracked.into_iter().take(4096) {
+            if files.len() >= MAX_REPO_FILES {
+                break;
+            }
+            let path = canonical_root.join(rel);
+            inspect_repo_file(&canonical_root, &path, skip_names, &mut files);
+        }
+        return files;
+    }
+
     walk_repo_dir(
         &canonical_root,
         &canonical_root,
@@ -241,6 +264,127 @@ pub fn collect_repo_files(repo_path: &Path, skip_names: &HashSet<String>) -> Vec
         &mut files,
     );
     files
+}
+
+/// List tracked file paths in a Git repository using `git ls-files -z`.
+/// Disables `core.fsmonitor` and hooks so scanning an untrusted directory
+/// cannot execute repository-configured commands, and allows cross-owner repos
+/// (e.g., `traur-hook` running as root over a user-owned cache).
+fn git_tracked_files(canonical_root: &Path) -> Option<Vec<PathBuf>> {
+    let output = run_with_timeout(
+        Command::new("git")
+            .args([
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "safe.directory=*",
+                "ls-files",
+                "-z",
+            ])
+            .current_dir(canonical_root),
+    )
+    .ok()?;
+
+    if !output.status.success() {
+        return None;
+    }
+
+    let mut paths: Vec<PathBuf> = output
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|entry| !entry.is_empty())
+        .map(bytes_to_pathbuf)
+        .collect();
+    paths.sort();
+    Some(paths)
+}
+
+#[cfg(unix)]
+fn bytes_to_pathbuf(bytes: &[u8]) -> PathBuf {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    PathBuf::from(OsStr::from_bytes(bytes))
+}
+
+#[cfg(not(unix))]
+fn bytes_to_pathbuf(bytes: &[u8]) -> PathBuf {
+    PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+}
+
+fn is_built_pkg_archive(file_name: &str) -> bool {
+    file_name.contains(".pkg.tar") || file_name.contains(".src.tar")
+}
+
+fn inspect_repo_file(
+    root: &Path,
+    path: &Path,
+    skip_names: &HashSet<String>,
+    out: &mut Vec<RepoFile>,
+) {
+    let Ok(sym_meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+        return;
+    }
+    let Ok(canonical_file) = path.canonicalize() else {
+        return;
+    };
+    if !canonical_file.starts_with(root) {
+        return;
+    }
+
+    let Ok(rel) = canonical_file.strip_prefix(root) else {
+        return;
+    };
+    let rel_path = rel.to_string_lossy().replace('\\', "/");
+    if matches!(
+        rel_path.as_str(),
+        "PKGBUILD" | ".SRCINFO" | "CASE" | "NOTICE"
+    ) || skip_names.contains(&rel_path)
+    {
+        return;
+    }
+    if let Some(name) = canonical_file.file_name().and_then(|n| n.to_str())
+        && is_built_pkg_archive(name)
+    {
+        return;
+    }
+
+    // Read first 4 bytes for ELF magic (`\x7fELF`) or shebang (`#!`).
+    let mut head = [0u8; 4];
+    let head_len = std::fs::File::open(&canonical_file)
+        .and_then(|mut f| f.read(&mut head))
+        .unwrap_or(0);
+
+    if head_len >= 4 && &head[..4] == b"\x7fELF" {
+        out.push(RepoFile {
+            rel_path,
+            is_elf_binary: true,
+            text_content: None,
+        });
+        return;
+    }
+
+    let ext = canonical_file
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let has_shebang = head_len >= 2 && &head[..2] == b"#!";
+
+    if (INSPECTABLE_TEXT_EXTS.contains(&ext.as_str()) || has_shebang)
+        && sym_meta.len() <= MAX_TEXT_FILE_BYTES
+        && let Ok(text) = std::fs::read_to_string(&canonical_file)
+    {
+        out.push(RepoFile {
+            rel_path,
+            is_elf_binary: false,
+            text_content: Some(text),
+        });
+    }
 }
 
 fn walk_repo_dir(
@@ -271,6 +415,11 @@ fn walk_repo_dir(
         if file_name == ".git" {
             continue;
         }
+        // In non-git package directories, top-level `src/` and `pkg/` are
+        // makepkg's extracted source and packaging trees, never AUR companion files.
+        if depth == 0 && matches!(file_name, "src" | "pkg") {
+            continue;
+        }
         let Ok(sym_meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
@@ -286,50 +435,7 @@ fn walk_repo_dir(
             continue;
         }
 
-        let Ok(rel) = path.strip_prefix(root) else {
-            continue;
-        };
-        let rel_path = rel.to_string_lossy().replace('\\', "/");
-        if matches!(
-            rel_path.as_str(),
-            "PKGBUILD" | ".SRCINFO" | "CASE" | "NOTICE"
-        ) || skip_names.contains(&rel_path)
-        {
-            continue;
-        }
-
-        // Read first 4 bytes for ELF magic (`\x7fELF`) or shebang (`#!`).
-        let mut head = [0u8; 4];
-        let head_len = std::fs::File::open(&path)
-            .and_then(|mut f| f.read(&mut head))
-            .unwrap_or(0);
-
-        if head_len >= 4 && &head[..4] == b"\x7fELF" {
-            out.push(RepoFile {
-                rel_path,
-                is_elf_binary: true,
-                text_content: None,
-            });
-            continue;
-        }
-
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase())
-            .unwrap_or_default();
-        let has_shebang = head_len >= 2 && &head[..2] == b"#!";
-
-        if (INSPECTABLE_TEXT_EXTS.contains(&ext.as_str()) || has_shebang)
-            && sym_meta.len() <= MAX_TEXT_FILE_BYTES
-            && let Ok(text) = std::fs::read_to_string(&path)
-        {
-            out.push(RepoFile {
-                rel_path,
-                is_elf_binary: false,
-                text_content: Some(text),
-            });
-        }
+        inspect_repo_file(root, &path, skip_names, out);
     }
 }
 
@@ -510,5 +616,64 @@ mod tests {
         assert!(files.iter().any(|f| f.rel_path == "validator" && f.is_elf_binary));
         assert!(files.iter().any(|f| f.rel_path == "helper.sh" && f.text_content.is_some()));
         assert!(!files.iter().any(|f| f.rel_path == "README.md"));
+    }
+
+    #[test]
+    fn non_git_dir_skips_top_level_src_and_pkg_dirs() {
+        let dir = std::env::temp_dir().join(format!("traur-aurgit-srcpkg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src/app")).unwrap();
+        std::fs::create_dir_all(dir.join("pkg/app/usr/bin")).unwrap();
+        std::fs::write(dir.join("PKGBUILD"), "pkgname=test\n").unwrap();
+        // Extracted upstream binaries in src/ and pkg/ must NOT trigger P-REPO-ELF-BINARY
+        std::fs::write(dir.join("src/app/upstream-bin"), b"\x7fELF\x02\x01\x01\x00").unwrap();
+        std::fs::write(dir.join("pkg/app/usr/bin/app"), b"\x7fELF\x02\x01\x01\x00").unwrap();
+        // Committed root ELF binary MUST still be caught
+        std::fs::write(dir.join("validator"), b"\x7fELF\x02\x01\x01\x00").unwrap();
+
+        let files = collect_repo_files(&dir, &HashSet::new());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(files.iter().any(|f| f.rel_path == "validator" && f.is_elf_binary));
+        assert!(!files.iter().any(|f| f.rel_path.starts_with("src/")));
+        assert!(!files.iter().any(|f| f.rel_path.starts_with("pkg/")));
+    }
+
+    #[test]
+    fn git_repo_ignores_untracked_makepkg_artifacts_but_catches_committed_elfs() {
+        let dir = std::env::temp_dir().join(format!("traur-aurgit-tracked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("PKGBUILD"), "pkgname=app-bin\npkgver=1.0\npkgrel=1\n").unwrap();
+
+        assert!(Command::new("git").args(["init", "-q"]).current_dir(&dir).status().unwrap().success());
+        assert!(Command::new("git").args(["add", "PKGBUILD"]).current_dir(&dir).status().unwrap().success());
+
+        // Simulate makepkg --verifysource & makepkg -o leaving untracked downloads and src/ + pkg/
+        std::fs::create_dir_all(dir.join("src/app")).unwrap();
+        std::fs::create_dir_all(dir.join("pkg/app")).unwrap();
+        std::fs::write(dir.join("src/app/chrome-sandbox"), b"\x7fELF\x02\x01\x01\x00").unwrap();
+        std::fs::write(dir.join("pkg/app/app"), b"\x7fELF\x02\x01\x01\x00").unwrap();
+        std::fs::write(dir.join("App-1.0.AppImage"), b"\x7fELF\x02\x01\x01\x00").unwrap();
+
+        let clean_files = collect_repo_files(&dir, &HashSet::new());
+        assert!(
+            clean_files.is_empty(),
+            "untracked src/, pkg/, and downloaded AppImage must be ignored: {clean_files:?}"
+        );
+
+        // Now simulate a malicious maintainer who actually committed an ELF even under src/
+        std::fs::write(dir.join("src/validator"), b"\x7fELF\x02\x01\x01\x00").unwrap();
+        assert!(Command::new("git").args(["add", "src/validator"]).current_dir(&dir).status().unwrap().success());
+
+        let poisoned_files = collect_repo_files(&dir, &HashSet::new());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            poisoned_files
+                .iter()
+                .any(|f| f.rel_path == "src/validator" && f.is_elf_binary),
+            "git-tracked ELF binary must still be caught even under src/: {poisoned_files:?}"
+        );
     }
 }
