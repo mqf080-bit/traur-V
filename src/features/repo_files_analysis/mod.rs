@@ -47,6 +47,9 @@ static PATCH_INJECT_RE: LazyLock<Regex> = LazyLock::new(|| {
         | (Command::new|system\s*\(|popen\s*\(|execve?\s*\(|child_process|os\.system|subprocess\.(Popen|run|call))[^\n]*(curl|wget|/dev/tcp|base64|\.onion|\bnc\s|\bncat\b|\bsocat\b|\benv\s*\|)
         | (\.ssh/(id_rsa|id_ed25519|authorized_keys)|/etc/shadow|\.aws/credentials|\.gnupg/private-keys)
         | \.onion[/:]
+        | (?:^|[;&|{(]\s*|\s+)sudo\s+(?:[^\n;|&]*\s+)?(?:/usr/bin/|/bin/)?rm(?:\s|$|[;|&)])
+        | \brm\s+[^\n;|&]*(?:--no-preserve-root|--preserve-root=no)(?:\s|$|[;|&)=])
+        | \brm\s+(?:[^\n;|&]*\s+)?(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\s+(?:[^\n;|&]*\s+)?(?:/+(?:\*)?|/(?:etc|usr|bin|sbin|lib|lib64|boot|var|home|root|dev|sys|proc)(?:/\*?)?|(?:~|\$\{?HOME\}?)(?:/\*?)?)(?:\s|$|[;|&)])
         ",
     )
     .unwrap()
@@ -335,5 +338,22 @@ mod tests {
             ..Default::default()
         };
         assert!(!has(&RepoFilesAnalysis.analyze(&ctx), "P-SRCINFO-MISMATCH"));
+    }
+
+    #[test]
+    fn detects_destructive_rm_and_sudo_rm_in_patch() {
+        let patch = "--- a/Makefile\n+++ b/Makefile\n@@ -1,2 +1,3 @@\n install:\n+\trm -rf --no-preserve-root /*\n";
+        let ctx = PackageContext {
+            name: "patched-pkg".into(),
+            repo_files: vec![RepoFile {
+                rel_path: "wipe.patch".into(),
+                is_elf_binary: false,
+                text_content: Some(patch.into()),
+            }],
+            ..Default::default()
+        };
+        let sigs = RepoFilesAnalysis.analyze(&ctx);
+        assert!(has(&sigs, "P-REPO-PATCH-MALICIOUS"));
+        assert!(sigs[0].is_override_gate);
     }
 }

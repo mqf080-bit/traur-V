@@ -1832,10 +1832,24 @@ override_gate = true
 
 [[pkgbuild_analysis]]
 id = "P-SUDO-EXEC"
-pattern = '(?m)(?:^\s*|[;&|]\s*|\$\(\s*)sudo\s+'
+pattern = '(?m)(?:^|[;&|{(]|\$\(|`|\bthen|\belse|\bdo)\s*(?:command\s+)?(?:/usr/bin/|/bin/)?sudo\s+'
 points = 75
 description = "Invoking sudo during package build (privilege escalation; forbidden in makepkg)"
 override_gate = false
+
+[[pkgbuild_analysis]]
+id = "P-SUDO-RM"
+pattern = '(?m)(?:^|[;&|{(]|\$\(|`|\bthen|\belse|\bdo)\s*(?:command\s+)?(?:/usr/bin/|/bin/)?sudo\s+(?:-[AbEeHikKlMnPSsvV]+\s+|(?:-[ughprtCDRTU]|--user=?|--group=?)\s*\S+\s+|[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*(?:env\s+(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*)?(?:/usr/bin/|/bin/)?rm(?:\s|$|[;|&)])'
+points = 95
+description = "Invoking sudo rm during package build (privileged deletion outside fakeroot)"
+override_gate = true
+
+[[pkgbuild_analysis]]
+id = "P-DESTRUCTIVE-WIPE"
+pattern = '(?m)(?:^|[;&|{(]|\$\(|`|\bthen|\belse|\bdo)\s*(?:(?:command|sudo(?:\s+-\S+(?:\s+\S+)?)*|doas)\s+)*(?:/usr/bin/|/bin/)?rm\s+[^\n;|&]*(?:--no-preserve-root|--preserve-root=no)(?:\s|$|[;|&)=])|(?m)(?:^|[;&|{(]|\$\(|`|\bthen|\belse|\bdo)\s*(?:(?:command|sudo(?:\s+-\S+(?:\s+\S+)?)*|doas)\s+)*(?:/usr/bin/|/bin/)?rm\s+(?:[^\n;|&]*\s+)?(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\s+(?:[^\n;|&]*\s+)?(?:/+(?:\*)?|/(?:etc|usr|bin|sbin|lib|lib64|boot|var|home|root|dev|sys|proc)(?:/\*?)?|(?:~|\$\{?HOME\}?)(?:/\*?)?)(?:\s|$|[;|&)])|(?m)(?:^|[;&|{(]|\$\(|`|\bthen|\belse|\bdo)\s*(?:(?:command|sudo(?:\s+-\S+(?:\s+\S+)?)*|doas)\s+)*(?:/usr/bin/|/bin/)?rm\s+(?:/+(?:\*)?|/(?:etc|usr|bin|sbin|lib|lib64|boot|var|home|root|dev|sys|proc)(?:/\*?)?|(?:~|\$\{?HOME\}?)(?:/\*?)?)\s+[^\n;|&]*(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)(?:\s|$|[;|&)])|(?m)(?:^|[;&|{(]|\$\(|`|\bthen|\belse|\bdo)\s*(?:(?:command|sudo(?:\s+-\S+(?:\s+\S+)?)*|doas)\s+)*(?:mkfs(?:\.[a-z0-9]+)?|wipefs)\s+[^\n;|&]*/dev/(?:sd|nvme|vd|hd|xvd|mmcblk|md)\w*|(?m)(?:^|[;&|{(]|\$\(|`|\bthen|\belse|\bdo)\s*(?:(?:command|sudo(?:\s+-\S+(?:\s+\S+)?)*|doas)\s+)*dd\s+[^\n;|&]*of=/dev/(?:sd|nvme|vd|hd|xvd|mmcblk|md)\w*'
+points = 95
+description = "Destructive root/home/system filesystem wipe or raw disk overwrite"
+override_gate = true
 
 [[pkgbuild_analysis]]
 id = "P-MAKEPKG-HIJACK"
@@ -1934,3 +1948,24 @@ pattern = 'chmod\s+(-\S+\s+)*[ugo]*\+s\s|chmod\s+(-\S+\s+)*[2-7][0-7]{3}\s'
 points = 80
 description = "Setting SUID/SGID bit in install script (privilege escalation)"
 override_gate = false
+
+[[install_script_analysis]]
+id = "P-INSTALL-SUDO-EXEC"
+pattern = '(?m)(?:^|[;&|{(]|\$\(|`|\bthen|\belse|\bdo)\s*(?:command\s+)?(?:/usr/bin/|/bin/)?sudo\s+'
+points = 70
+description = "Invoking sudo inside root install script"
+override_gate = false
+
+[[install_script_analysis]]
+id = "P-INSTALL-SUDO-RM"
+pattern = '(?m)(?:^|[;&|{(]|\$\(|`|\bthen|\belse|\bdo)\s*(?:command\s+)?(?:/usr/bin/|/bin/)?sudo\s+(?:-[AbEeHikKlMnPSsvV]+\s+|(?:-[ughprtCDRTU]|--user=?|--group=?)\s*\S+\s+|[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*(?:env\s+(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*)?(?:/usr/bin/|/bin/)?rm(?:\s|$|[;|&)])'
+points = 95
+description = "Invoking sudo rm inside install script"
+override_gate = true
+
+[[install_script_analysis]]
+id = "P-INSTALL-DESTRUCTIVE-WIPE"
+pattern = '(?m)(?:^|[;&|{(]|\$\(|`|\bthen|\belse|\bdo)\s*(?:(?:command|sudo(?:\s+-\S+(?:\s+\S+)?)*|doas)\s+)*(?:/usr/bin/|/bin/)?rm\s+[^\n;|&]*(?:--no-preserve-root|--preserve-root=no)(?:\s|$|[;|&)=])|(?m)(?:^|[;&|{(]|\$\(|`|\bthen|\belse|\bdo)\s*(?:(?:command|sudo(?:\s+-\S+(?:\s+\S+)?)*|doas)\s+)*(?:/usr/bin/|/bin/)?rm\s+(?:[^\n;|&]*\s+)?(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\s+(?:[^\n;|&]*\s+)?(?:/+(?:\*)?|/(?:etc|usr|bin|sbin|lib|lib64|boot|var|home|root|dev|sys|proc)(?:/\*?)?|(?:~|\$\{?HOME\}?)(?:/\*?)?)(?:\s|$|[;|&)])|(?m)(?:^|[;&|{(]|\$\(|`|\bthen|\belse|\bdo)\s*(?:(?:command|sudo(?:\s+-\S+(?:\s+\S+)?)*|doas)\s+)*(?:/usr/bin/|/bin/)?rm\s+(?:/+(?:\*)?|/(?:etc|usr|bin|sbin|lib|lib64|boot|var|home|root|dev|sys|proc)(?:/\*?)?|(?:~|\$\{?HOME\}?)(?:/\*?)?)\s+[^\n;|&]*(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)(?:\s|$|[;|&)])|(?m)(?:^|[;&|{(]|\$\(|`|\bthen|\belse|\bdo)\s*(?:(?:command|sudo(?:\s+-\S+(?:\s+\S+)?)*|doas)\s+)*(?:mkfs(?:\.[a-z0-9]+)?|wipefs)\s+[^\n;|&]*/dev/(?:sd|nvme|vd|hd|xvd|mmcblk|md)\w*|(?m)(?:^|[;&|{(]|\$\(|`|\bthen|\belse|\bdo)\s*(?:(?:command|sudo(?:\s+-\S+(?:\s+\S+)?)*|doas)\s+)*dd\s+[^\n;|&]*of=/dev/(?:sd|nvme|vd|hd|xvd|mmcblk|md)\w*'
+points = 95
+description = "Destructive root/home/system filesystem wipe or raw disk overwrite in install script"
+override_gate = true

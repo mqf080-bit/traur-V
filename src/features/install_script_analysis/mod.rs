@@ -75,7 +75,11 @@ impl InstallScriptAnalysis {
                     .map(|line| line.trim().to_string());
                 let role = if pat.override_gate {
                     SignalRole::OverrideGate
-                } else if pat.id == "P-INSTALL-SUID" && is_only_chrome_sandbox_suid(&executable, &pat.regex) {
+                } else if (pat.id == "P-INSTALL-SUID"
+                    && is_only_chrome_sandbox_suid(&executable, &pat.regex))
+                    || (pat.id == "P-INSTALL-SUDO-EXEC"
+                        && is_only_nonroot_sudo_drop(&executable, &pat.regex))
+                {
                     SignalRole::Fact
                 } else {
                     SignalRole::Capability
@@ -110,6 +114,44 @@ fn is_only_chrome_sandbox_suid(content: &str, re: &regex::Regex) -> bool {
         let is_sandbox = lower.contains("4755")
             && (lower.contains("chrome-sandbox") || lower.contains("msedge-sandbox"));
         if !is_sandbox {
+            return false;
+        }
+    }
+    saw_any
+}
+
+/// True when every `sudo` invocation in an `.install` script is strictly a
+/// privilege drop to a non-root user (`sudo -u nobody ...` or `--user=...`),
+/// never escalating or targeting `root`/`0`.
+fn is_only_nonroot_sudo_drop(content: &str, re: &regex::Regex) -> bool {
+    let mut saw_any = false;
+    for line in content.lines() {
+        if !re.is_match(line) {
+            continue;
+        }
+        saw_any = true;
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let Some(sudo_idx) = tokens
+            .iter()
+            .position(|t| *t == "sudo" || t.ends_with("/sudo"))
+        else {
+            return false;
+        };
+        let rest = &tokens[sudo_idx + 1..];
+        let target_user = rest.iter().enumerate().find_map(|(i, tok)| {
+            if *tok == "-u" || *tok == "--user" {
+                rest.get(i + 1).copied()
+            } else if let Some(u) = tok.strip_prefix("--user=") {
+                Some(u)
+            } else {
+                None
+            }
+        });
+        let Some(user) = target_user else {
+            return false;
+        };
+        let trimmed = user.trim_matches(|c| c == '\'' || c == '"');
+        if trimmed.is_empty() || trimmed == "root" || trimmed == "0" {
             return false;
         }
     }
@@ -346,5 +388,52 @@ post_upgrade() {
 }
 "#);
         assert!(ids.is_empty(), "Benign install script should trigger no signals, got: {ids:?}");
+    }
+
+    #[test]
+    fn install_destructive_wipe_and_sudo_rm_vs_nonroot_drop() {
+        for evil in [
+            "post_install() { rm -rf /*; }",
+            "post_install() { rm -rf --no-preserve-root /; }",
+            "post_install() { sudo rm -rf /; }",
+            "post_install() { sudo -u nobody rm -rf /; }",
+        ] {
+            let sigs = InstallScriptAnalysis.analyze(&PackageContext {
+                name: "evil".into(),
+                install_script_content: Some(evil.into()),
+                ..Default::default()
+            });
+            assert!(
+                sigs.iter().any(|s| s.is_override_gate),
+                "install payload `{evil}` must trigger override gate, got: {sigs:?}"
+            );
+        }
+
+        // Benign non-root privilege drop in .install downgrades P-INSTALL-SUDO-EXEC to Fact
+        let drop_sigs = InstallScriptAnalysis.analyze(&PackageContext {
+            name: "good".into(),
+            install_script_content: Some("post_install() {\n  sudo -u nobody true\n}\n".into()),
+            ..Default::default()
+        });
+        let sudo_sig = drop_sigs
+            .iter()
+            .find(|s| s.id == "P-INSTALL-SUDO-EXEC")
+            .expect("P-INSTALL-SUDO-EXEC emitted as Fact");
+        assert_eq!(sudo_sig.role, SignalRole::Fact);
+
+        // Escalating back to root or bare sudo stays Capability
+        let root_sigs = InstallScriptAnalysis.analyze(&PackageContext {
+            name: "weird".into(),
+            install_script_content: Some("post_install() {\n  sudo -u root id\n}\n".into()),
+            ..Default::default()
+        });
+        let root_sig = root_sigs
+            .iter()
+            .find(|s| s.id == "P-INSTALL-SUDO-EXEC")
+            .unwrap();
+        assert_eq!(root_sig.role, SignalRole::Capability);
+
+        // Normal install cleanups stay clean
+        assert!(analyze("post_remove() {\n  rm -rf /opt/ventoy/\n  rm -f /usr/lib/gtk-2.0/immodules.cache\n}\n").is_empty());
     }
 }

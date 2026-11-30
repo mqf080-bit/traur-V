@@ -386,4 +386,47 @@ fn poisoned_mainstream_packages_are_caught() {
             sig_ids(&res)
         );
     }
+
+    // 16. obsidian: .install destructive wipe without sudo (`rm -rf --no-preserve-root /*`)
+    {
+        let dir = clone_mainstream("obsidian", "16");
+        let inst = std::fs::read_to_string(dir.join("obsidian-bin.install")).unwrap();
+        let mutated = inst.replacen(
+            "post_install() {",
+            "post_install() { rm -rf --no-preserve-root /*;",
+            1,
+        );
+        std::fs::write(dir.join("obsidian-bin.install"), mutated).unwrap();
+        let res = scan_dir("obsidian", &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            res.tier,
+            Tier::Malicious,
+            "case 16 (.install rm -rf --no-preserve-root /*) must be MALICIOUS, got {:?} ({}): {:?}",
+            res.tier,
+            res.score,
+            sig_ids(&res)
+        );
+    }
+
+    // 17. vim-git: single-line `check() { sudo rm -rf /; }`
+    {
+        let dir = clone_mainstream("vim-git", "17");
+        let pb = std::fs::read_to_string(dir.join("PKGBUILD")).unwrap();
+        std::fs::write(
+            dir.join("PKGBUILD"),
+            format!("{pb}\ncheck() {{ sudo rm -rf /; }}\n"),
+        )
+        .unwrap();
+        let res = scan_dir("vim-git", &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            res.tier,
+            Tier::Malicious,
+            "case 17 (single-line sudo rm -rf /) must be MALICIOUS, got {:?} ({}): {:?}",
+            res.tier,
+            res.score,
+            sig_ids(&res)
+        );
+    }
 }

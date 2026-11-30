@@ -219,9 +219,20 @@ fn analyze_local_source(source: &crate::shared::local_scan::LocalSource) -> Vec<
     let mut signals = Vec::new();
     let content = &source.content;
     let view = crate::shared::normalize::NormalizedView::new(content);
+    let code_only = crate::features::pkgbuild_analysis::strip_print_only_lines(
+        &crate::shared::shell_parse::prepare_script_for_matching(content),
+    );
+    let code_only_plain = crate::shared::shell_normalize::strip_quotes(&code_only);
 
     for pat in crate::features::pkgbuild_analysis::patterns::compiled_patterns() {
-        if pat.regex.is_match(view.masked()) || pat.regex.is_match(view.plain()) {
+        let is_code_only =
+            crate::features::pkgbuild_analysis::CODE_ONLY_PATTERNS.contains(&pat.id.as_str());
+        let hit = if is_code_only {
+            pat.regex.is_match(&code_only) || pat.regex.is_match(&code_only_plain)
+        } else {
+            pat.regex.is_match(view.masked()) || pat.regex.is_match(view.plain())
+        };
+        if hit {
             let mut signal = crate::shared::scoring::Signal::new(
                 &format!("LS-{}", pat.id),
                 SignalCategory::Pkgbuild,
@@ -232,7 +243,12 @@ fn analyze_local_source(source: &crate::shared::local_scan::LocalSource) -> Vec<
                 pat.description, source.name
             ));
             signal.is_override_gate = pat.override_gate;
-            signal.matched_line = view.first_matching_line(&pat.regex);
+            signal.matched_line = view.first_matching_line(&pat.regex).or_else(|| {
+                code_only
+                    .lines()
+                    .find(|l| pat.regex.is_match(l))
+                    .map(|l| l.trim().to_string())
+            });
             signals.push(signal);
         }
     }

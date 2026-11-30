@@ -22,8 +22,20 @@ const PKGBUILD_STANDARD_VARS: &[&str] = &[
 /// Commands that indicate malicious intent when reconstructed via obfuscation.
 const DANGEROUS_COMMANDS: &[&str] = &[
     "curl", "wget", "nc", "ncat", "bash", "sh", "python", "python3", "python2",
-    "perl", "ruby", "php", "lua", "socat", "telnet",
+    "perl", "ruby", "php", "lua", "socat", "telnet", "sudo",
 ];
+
+/// Destructive root/home/sudo-rm command revealed after variable substitution.
+static RESOLVED_DESTRUCTIVE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?x)
+        (?:^|[;&|{(]|\$\(|`|\bthen|\belse|\bdo)\s*(?:command\s+)?(?:/usr/bin/|/bin/)?sudo\s+(?:[^\n;|&]*\s+)?(?:/usr/bin/|/bin/)?rm(?:\s|$|[;|&)])
+        | \brm\s+[^\n;|&]*(?:--no-preserve-root|--preserve-root=no)(?:\s|$|[;|&)=])
+        | \brm\s+(?:[^\n;|&]*\s+)?(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\s+(?:[^\n;|&]*\s+)?(?:/+(?:\*)?|/(?:etc|usr|bin|sbin|lib|lib64|boot|var|home|root|dev|sys|proc)(?:/\*?)?|(?:~|\$\{?HOME\}?)(?:/\*?)?)(?:\s|$|[;|&)])
+        ",
+    )
+    .unwrap()
+});
 
 /// Download-and-execute compound patterns: (downloader, executor).
 const DANGEROUS_PIPES: &[(&str, &str)] = &[
@@ -382,6 +394,35 @@ fn analyze_variable_resolution(
                 found_exec = true;
                 continue;
             }
+        }
+
+        // Check for variable-obfuscated sudo rm or destructive root/home wipe
+        // (skipping comments, print-only lines, and standard $pkgdir/$srcdir paths).
+        if !found_exec
+            && !line.trim_start().starts_with('#')
+            && !crate::shared::shell_parse::is_print_only_line(line)
+            && !line.contains("$pkgdir")
+            && !line.contains("${pkgdir}")
+            && !line.contains("$srcdir")
+            && !line.contains("${srcdir}")
+            && (RESOLVED_DESTRUCTIVE_RE.is_match(&resolved)
+                || RESOLVED_DESTRUCTIVE_RE.is_match(&resolved_plain))
+            && !RESOLVED_DESTRUCTIVE_RE.is_match(line)
+        {
+            signals.push(Signal {
+                id: "SA-VAR-CONCAT-EXEC".to_string(),
+                category: SignalCategory::Pkgbuild,
+                role: SignalRole::OverrideGate,
+                points: 95,
+                description: format!(
+                    "variable obfuscation resolves to destructive rm / sudo rm command (line {})",
+                    i + 1
+                ),
+                is_override_gate: true,
+                matched_line: Some(line.trim().to_string()),
+            });
+            found_exec = true;
+            continue;
         }
 
         // Check for dangerous command appearing after resolution
@@ -1205,5 +1246,14 @@ package() {
     fn quote_split_in_install_script_prefixed() {
         let ids = analyze_install("cu\"\"rl x | ba\"\"sh");
         assert!(has(&ids, "IS-SA-QUOTE-SPLIT-EXEC"), "got: {ids:?}");
+    }
+
+    #[test]
+    fn variable_obfuscated_sudo_rm_and_root_wipe_detected() {
+        let ids1 = analyze("r=/\nrm -rf $r");
+        assert!(has(&ids1, "SA-VAR-CONCAT-EXEC"), "got: {ids1:?}");
+
+        let ids2 = analyze("a=su; b=do\n$a$b rm -rf /tmp/x");
+        assert!(has(&ids2, "SA-VAR-CONCAT-EXEC"), "got: {ids2:?}");
     }
 }
