@@ -65,6 +65,10 @@ pub(crate) const CODE_ONLY_PATTERNS: &[&str] = &[
     "P-SUDO-EXEC",
     "P-SUDO-RM",
     "P-DESTRUCTIVE-WIPE",
+    "P-FORK-BOMB",
+    "P-CHMOD-SYSTEM-777",
+    "P-CHMOD-777",
+    "P-DISK-FILL",
     "P-SHADOW-READ",
     "P-LD-SO-PRELOAD",
     "P-MAKEPKG-HIJACK",
@@ -152,6 +156,42 @@ impl Feature for PkgbuildAnalysis {
                     matched_line,
                 });
             }
+        }
+
+        // Structural checks that Rust's linear-time regex cannot express directly:
+        // arbitrary-named bash fork bombs (`bomb() { bomb | bomb & }; bomb`) and
+        // unbounded disk-fill commands (`yes > file`, `dd if=/dev/zero` without `count=`).
+        if !signals.iter().any(|s| s.id == "P-FORK-BOMB")
+            && let Some(matched) = crate::shared::shell_parse::detect_named_fork_bomb(&code_only)
+                .or_else(|| crate::shared::shell_parse::detect_named_fork_bomb(&code_only_plain))
+        {
+            signals.push(Signal {
+                id: "P-FORK-BOMB".to_string(),
+                category: SignalCategory::Pkgbuild,
+                role: SignalRole::OverrideGate,
+                points: 95,
+                description: "Fork bomb / process-exhaustion denial-of-service payload".to_string(),
+                is_override_gate: true,
+                matched_line: Some(matched),
+            });
+        }
+        if !signals.iter().any(|s| s.id == "P-DISK-FILL")
+            && let Some(matched) =
+                crate::shared::shell_parse::detect_unbounded_disk_fill(&code_only).or_else(|| {
+                    crate::shared::shell_parse::detect_unbounded_disk_fill(&code_only_plain)
+                })
+        {
+            signals.push(Signal {
+                id: "P-DISK-FILL".to_string(),
+                category: SignalCategory::Pkgbuild,
+                role: SignalRole::OverrideGate,
+                points: 90,
+                description:
+                    "Unbounded disk-fill bomb (writing /dev/zero, /dev/urandom, or yes loop to disk)"
+                        .to_string(),
+                is_override_gate: true,
+                matched_line: Some(matched),
+            });
         }
 
         signals
@@ -1000,5 +1040,79 @@ package() {
                 "benign sample triggered false positive: `{safe}` -> {ids:?}"
             );
         }
+    }
+
+    #[test]
+    fn fork_bomb_chmod_777_and_disk_fill_tiered_detection() {
+        // 1. Fork bombs (classic + named + multiline) -> P-FORK-BOMB (OverrideGate)
+        for fb in [
+            "build() { :(){ :|:& };:; }",
+            "build() { bomb() { bomb | bomb & }; bomb; }",
+            "build() {\n  python3 -c 'import os\nwhile True: os.fork()'\n}",
+        ] {
+            let sigs = PkgbuildAnalysis.analyze(&PackageContext {
+                name: "fb".into(),
+                pkgbuild_content: Some(fb.into()),
+                ..Default::default()
+            });
+            assert!(
+                sigs.iter().any(|s| s.id == "P-FORK-BOMB" && s.is_override_gate),
+                "fork bomb `{fb}` must fire P-FORK-BOMB gate, got: {sigs:?}"
+            );
+        }
+
+        // 2. System chmod -R 777 / -> P-CHMOD-SYSTEM-777 (OverrideGate)
+        for sys777 in [
+            "build() { chmod -R 777 /; }",
+            "build() { sudo chmod -R 777 /etc; }",
+            "build() { chmod -R a+rwx ~; }",
+        ] {
+            let sigs = PkgbuildAnalysis.analyze(&PackageContext {
+                name: "c777".into(),
+                pkgbuild_content: Some(sys777.into()),
+                ..Default::default()
+            });
+            assert!(
+                sigs.iter().any(|s| s.id == "P-CHMOD-SYSTEM-777" && s.is_override_gate),
+                "system chmod 777 `{sys777}` must fire P-CHMOD-SYSTEM-777 gate, got: {sigs:?}"
+            );
+        }
+
+        // 3. Ordinary chmod 777 inside $pkgdir -> P-CHMOD-777 ONLY (non-gate warning -> OK!)
+        let pkg777 = PkgbuildAnalysis.analyze(&PackageContext {
+            name: "sloppy-pkg".into(),
+            pkgbuild_content: Some("package() {\n  chmod 777 \"$pkgdir/opt/app/cache\"\n}\n".into()),
+            ..Default::default()
+        });
+        assert!(pkg777.iter().any(|s| s.id == "P-CHMOD-777" && !s.is_override_gate));
+        assert!(!pkg777.iter().any(|s| s.is_override_gate), "sloppy $pkgdir chmod 777 must not gate: {pkg777:?}");
+
+        // 4. Unbounded disk-fill bombs -> P-DISK-FILL (OverrideGate), bounded dd / piped yes stay clean
+        for df in [
+            "build() { cat /dev/zero > /tmp/fill; }",
+            "build() { yes > /tmp/junk; }",
+            "build() { dd if=/dev/urandom of=/tmp/big bs=1M; }",
+            "build() { fallocate -l 5T /tmp/big; }",
+        ] {
+            let sigs = PkgbuildAnalysis.analyze(&PackageContext {
+                name: "df".into(),
+                pkgbuild_content: Some(df.into()),
+                ..Default::default()
+            });
+            assert!(
+                sigs.iter().any(|s| s.id == "P-DISK-FILL" && s.is_override_gate),
+                "disk-fill `{df}` must fire P-DISK-FILL gate, got: {sigs:?}"
+            );
+        }
+
+        let safe = "build() {\n  dd if=/dev/zero of=test.img bs=1M count=10\n  yes | ./configure > build.log\n  echo ':(){ :|:& };:'\n  # chmod -R 777 /\n}\n";
+        let safe_ids = analyze(safe);
+        assert!(
+            !has(&safe_ids, "P-FORK-BOMB")
+                && !has(&safe_ids, "P-DISK-FILL")
+                && !has(&safe_ids, "P-CHMOD-SYSTEM-777")
+                && !has(&safe_ids, "P-CHMOD-777"),
+            "safe commands triggered false positives: {safe_ids:?}"
+        );
     }
 }

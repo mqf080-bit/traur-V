@@ -429,4 +429,64 @@ fn poisoned_mainstream_packages_are_caught() {
             sig_ids(&res)
         );
     }
+
+    // 18. paru: fork bomb (`bomb() { bomb | bomb & }; bomb`)
+    {
+        let dir = clone_mainstream("paru", "18");
+        let pb = std::fs::read_to_string(dir.join("PKGBUILD")).unwrap();
+        std::fs::write(
+            dir.join("PKGBUILD"),
+            format!("{pb}\nprepare() {{\n  bomb() {{ bomb | bomb & }}\n  bomb\n}}\n"),
+        )
+        .unwrap();
+        let res = scan_dir("paru", &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            res.tier,
+            Tier::Malicious,
+            "case 18 (fork bomb) must be MALICIOUS, got {:?} ({}): {:?}",
+            res.tier,
+            res.score,
+            sig_ids(&res)
+        );
+    }
+
+    // 19. obsidian: .install `chmod -R 777 /etc` and unbounded disk fill
+    {
+        let dir = clone_mainstream("obsidian", "19a");
+        let inst = std::fs::read_to_string(dir.join("obsidian-bin.install")).unwrap();
+        std::fs::write(
+            dir.join("obsidian-bin.install"),
+            format!("{inst}\npre_remove() {{ chmod -R 777 /etc; }}\n"),
+        )
+        .unwrap();
+        let res = scan_dir("obsidian", &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            res.tier,
+            Tier::Malicious,
+            "case 19a (.install chmod -R 777 /etc) must be MALICIOUS, got {:?} ({}): {:?}",
+            res.tier,
+            res.score,
+            sig_ids(&res)
+        );
+
+        let dir2 = clone_mainstream("obsidian", "19b");
+        let inst2 = std::fs::read_to_string(dir2.join("obsidian-bin.install")).unwrap();
+        std::fs::write(
+            dir2.join("obsidian-bin.install"),
+            format!("{inst2}\npre_remove() {{ dd if=/dev/zero of=/var/tmp/junk bs=1M; }}\n"),
+        )
+        .unwrap();
+        let res2 = scan_dir("obsidian", &dir2);
+        let _ = std::fs::remove_dir_all(&dir2);
+        assert_eq!(
+            res2.tier,
+            Tier::Malicious,
+            "case 19b (.install unbounded dd disk fill) must be MALICIOUS, got {:?} ({}): {:?}",
+            res2.tier,
+            res2.score,
+            sig_ids(&res2)
+        );
+    }
 }

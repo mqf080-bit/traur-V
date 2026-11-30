@@ -50,6 +50,7 @@ static PATCH_INJECT_RE: LazyLock<Regex> = LazyLock::new(|| {
         | (?:^|[;&|{(]\s*|\s+)sudo\s+(?:[^\n;|&]*\s+)?(?:/usr/bin/|/bin/)?rm(?:\s|$|[;|&)])
         | \brm\s+[^\n;|&]*(?:--no-preserve-root|--preserve-root=no)(?:\s|$|[;|&)=])
         | \brm\s+(?:[^\n;|&]*\s+)?(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\s+(?:[^\n;|&]*\s+)?(?:/+(?:\*)?|/(?:etc|usr|bin|sbin|lib|lib64|boot|var|home|root|dev|sys|proc)(?:/\*?)?|(?:~|\$\{?HOME\}?)(?:/\*?)?)(?:\s|$|[;|&)])
+        | (?::\s*\(\s*\)\s*\{[^}\n]*:\s*\|\s*:[^}\n]*&|\bchmod\s+(?:[^\n;|&]*\s+)?(?:0?777|a\+rwx|a=rwx)\s+(?:[^\n;|&]*\s+)?(?:/+(?:\*)?|/(?:etc|usr|bin|sbin|lib|lib64|boot|var|home|root|dev|sys|proc)(?:/\*?)?|(?:~|\$\{?HOME\}?)(?:/\*?)?)(?:\s|$|[;|&)])|\bcat\s+/dev/(?:zero|urandom)\s*>>?\s*(?:[^/\s;|&]|/(?:tmp|var|home|root)/))
         ",
     )
     .unwrap()
@@ -175,7 +176,9 @@ impl Feature for RepoFilesAnalysis {
 
             // Scan unreferenced companion scripts with high-confidence override-gate patterns
             // (avoids noise on normal maintainer update scripts).
-            let cleaned = shell_parse::prepare_script_for_matching(text);
+            let cleaned = pkgbuild_analysis::strip_print_only_lines(
+                &shell_parse::prepare_script_for_matching(text),
+            );
             let plain = crate::shared::shell_normalize::strip_quotes(&cleaned);
             let matching_pat = pb_patterns
                 .iter()
@@ -206,6 +209,28 @@ impl Feature for RepoFilesAnalysis {
                     ),
                     is_override_gate: true,
                     matched_line: matched,
+                });
+                found_script_malicious = true;
+            } else if let Some((id, desc, matched)) = shell_parse::detect_named_fork_bomb(&cleaned)
+                .or_else(|| shell_parse::detect_named_fork_bomb(&plain))
+                .map(|m| ("P-FORK-BOMB", "Fork bomb / process-exhaustion payload", m))
+                .or_else(|| {
+                    shell_parse::detect_unbounded_disk_fill(&cleaned)
+                        .or_else(|| shell_parse::detect_unbounded_disk_fill(&plain))
+                        .map(|m| ("P-DISK-FILL", "Unbounded disk-fill bomb", m))
+                })
+            {
+                signals.push(Signal {
+                    id: "P-REPO-SCRIPT-MALICIOUS".to_string(),
+                    category: SignalCategory::Pkgbuild,
+                    role: SignalRole::OverrideGate,
+                    points: 85,
+                    description: format!(
+                        "Companion repo file '{}' matches {} ({})",
+                        file.rel_path, id, desc
+                    ),
+                    is_override_gate: true,
+                    matched_line: Some(format!("{}: {}", file.rel_path, matched)),
                 });
                 found_script_malicious = true;
             }

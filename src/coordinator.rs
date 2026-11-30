@@ -253,6 +253,37 @@ fn analyze_local_source(source: &crate::shared::local_scan::LocalSource) -> Vec<
         }
     }
 
+    if !signals.iter().any(|s| s.id == "LS-P-FORK-BOMB")
+        && let Some(matched) = crate::shared::shell_parse::detect_named_fork_bomb(&code_only)
+            .or_else(|| crate::shared::shell_parse::detect_named_fork_bomb(&code_only_plain))
+    {
+        signals.push(
+            crate::shared::scoring::Signal::new("LS-P-FORK-BOMB", SignalCategory::Pkgbuild, 95)
+                .with_description(format!(
+                    "Fork bomb / process-exhaustion denial-of-service payload (in local source file {})",
+                    source.name
+                ))
+                .with_line(matched)
+                .as_gate(),
+        );
+    }
+    if !signals.iter().any(|s| s.id == "LS-P-DISK-FILL")
+        && let Some(matched) =
+            crate::shared::shell_parse::detect_unbounded_disk_fill(&code_only).or_else(|| {
+                crate::shared::shell_parse::detect_unbounded_disk_fill(&code_only_plain)
+            })
+    {
+        signals.push(
+            crate::shared::scoring::Signal::new("LS-P-DISK-FILL", SignalCategory::Pkgbuild, 90)
+                .with_description(format!(
+                    "Unbounded disk-fill bomb (in local source file {})",
+                    source.name
+                ))
+                .with_line(matched)
+                .as_gate(),
+        );
+    }
+
     // Composition engines treat the file as its own script. The content goes in
     // *both* slots because a local source may be sourced directly (top-level
     // statements, no function) or define `.install`-style hooks; the region

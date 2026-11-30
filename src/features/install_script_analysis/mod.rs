@@ -96,6 +96,39 @@ impl InstallScriptAnalysis {
             }
         }
 
+        if !signals.iter().any(|s| s.id == "P-INSTALL-FORK-BOMB")
+            && let Some(matched) = crate::shared::shell_parse::detect_named_fork_bomb(&executable)
+                .or_else(|| crate::shared::shell_parse::detect_named_fork_bomb(&plain))
+        {
+            signals.push(Signal {
+                id: "P-INSTALL-FORK-BOMB".to_string(),
+                category: SignalCategory::Pkgbuild,
+                role: SignalRole::OverrideGate,
+                points: 95,
+                description:
+                    "Fork bomb / process-exhaustion denial-of-service payload in install script"
+                        .to_string(),
+                is_override_gate: true,
+                matched_line: Some(matched),
+            });
+        }
+        if !signals.iter().any(|s| s.id == "P-INSTALL-DISK-FILL")
+            && let Some(matched) =
+                crate::shared::shell_parse::detect_unbounded_disk_fill(&executable)
+                    .or_else(|| crate::shared::shell_parse::detect_unbounded_disk_fill(&plain))
+        {
+            signals.push(Signal {
+                id: "P-INSTALL-DISK-FILL".to_string(),
+                category: SignalCategory::Pkgbuild,
+                role: SignalRole::OverrideGate,
+                points: 90,
+                description: "Unbounded disk-fill bomb in install script (writing /dev/zero, /dev/urandom, or yes loop to disk)"
+                    .to_string(),
+                is_override_gate: true,
+                matched_line: Some(matched),
+            });
+        }
+
         signals
     }
 }
@@ -435,5 +468,36 @@ post_upgrade() {
 
         // Normal install cleanups stay clean
         assert!(analyze("post_remove() {\n  rm -rf /opt/ventoy/\n  rm -f /usr/lib/gtk-2.0/immodules.cache\n}\n").is_empty());
+    }
+
+    #[test]
+    fn install_fork_bomb_chmod_777_and_disk_fill() {
+        for (payload, expected_id) in [
+            ("post_install() { :(){ :|:& };:; }", "P-INSTALL-FORK-BOMB"),
+            ("post_install() { boom() { boom | boom & }; boom; }", "P-INSTALL-FORK-BOMB"),
+            ("post_install() { chmod -R 777 /etc; }", "P-INSTALL-CHMOD-SYSTEM-777"),
+            ("post_install() { cat /dev/zero > /var/tmp/fill; }", "P-INSTALL-DISK-FILL"),
+            ("post_install() { dd if=/dev/urandom of=/tmp/fill bs=4M; }", "P-INSTALL-DISK-FILL"),
+            ("post_install() { yes > /tmp/fill; }", "P-INSTALL-DISK-FILL"),
+        ] {
+            let sigs = InstallScriptAnalysis.analyze(&PackageContext {
+                name: "evil".into(),
+                install_script_content: Some(payload.into()),
+                ..Default::default()
+            });
+            assert!(
+                sigs.iter().any(|s| s.id == expected_id && s.is_override_gate),
+                "expected `{expected_id}` gate for `{payload}`, got: {sigs:?}"
+            );
+        }
+
+        // Ordinary chmod 777 on app dir in .install warns without override gate
+        let app777 = InstallScriptAnalysis.analyze(&PackageContext {
+            name: "sloppy".into(),
+            install_script_content: Some("post_install() { chmod 777 /opt/myapp/cache; }".into()),
+            ..Default::default()
+        });
+        assert!(app777.iter().any(|s| s.id == "P-INSTALL-CHMOD-777" && !s.is_override_gate));
+        assert!(!app777.iter().any(|s| s.is_override_gate));
     }
 }

@@ -1852,6 +1852,34 @@ description = "Destructive root/home/system filesystem wipe or raw disk overwrit
 override_gate = true
 
 [[pkgbuild_analysis]]
+id = "P-FORK-BOMB"
+pattern = '(?m)(?:^|[;&|{(\s]\s*)(?::\s*\(\s*\)\s*\{[^}\n]*:\s*\|\s*:[^}\n]*&|\.\s*\(\s*\)\s*\{[^}\n]*\.\s*\|\s*\.[^}\n]*&)|\bwhile\s+(?:True|1)\s*:\s*(?:os\.)?fork\s*\(|\bperl\s+[^\n]*fork\s+while\s+fork\b'
+points = 95
+description = "Fork bomb / process-exhaustion denial-of-service payload"
+override_gate = true
+
+[[pkgbuild_analysis]]
+id = "P-CHMOD-SYSTEM-777"
+pattern = '(?m)(?:^|[;&|{(]|\$\(|`|\bthen|\belse|\bdo|-exec)\s*(?:(?:command|sudo(?:\s+-\S+(?:\s+\S+)?)*|doas)\s+)*(?:/usr/bin/|/bin/)?chmod\s+(?:[^\n;|&]*\s+)?(?:0?777|a\+rwx|a=rwx|ugo\+rwx|ugo=rwx)\s+(?:[^\n;|&]*\s+)?(?:/+(?:\*)?|/(?:etc|usr|bin|sbin|lib|lib64|boot|var|home|root|dev|sys|proc)(?:/\*?)?|(?:~|\$\{?HOME\}?)(?:/\*?)?)(?:\s|$|[;|&)])'
+points = 95
+description = "Setting world-writable 777 permissions on root, home, or critical system directory"
+override_gate = true
+
+[[pkgbuild_analysis]]
+id = "P-CHMOD-777"
+pattern = '(?m)(?:^|[;&|{(]|\$\(|`|\bthen|\belse|\bdo|-exec)\s*(?:(?:command|sudo(?:\s+-\S+(?:\s+\S+)?)*|doas)\s+)*(?:/usr/bin/|/bin/)?chmod\s+(?:-\S+\s+)*(?:0?777|a\+rwx|a=rwx|ugo\+rwx|ugo=rwx)(?:\s|$)'
+points = 50
+description = "Setting world-writable 777 permissions (insecure permission mode)"
+override_gate = false
+
+[[pkgbuild_analysis]]
+id = "P-DISK-FILL"
+pattern = '(?m)(?:^|[;&|{(]|\$\(|`|\bthen|\belse|\bdo)\s*(?:(?:command|sudo(?:\s+-\S+(?:\s+\S+)?)*|doas)\s+)*(?:cat\s+/dev/(?:zero|urandom|random)\s*>>?\s*(?:[^/\s;|&]|/(?:tmp|var|home|root|etc|opt|mnt|media)/)|cp\s+(?:-\S+\s+)*/dev/(?:zero|urandom|random)\s+(?:[^/\s;|&]|/(?:tmp|var|home|root|etc|opt|mnt|media)/))|\bfallocate\s+[^\n;|&]*-l\s*\d+[tTpPeE]\b'
+points = 90
+description = "Unbounded disk-fill bomb (writing /dev/zero, /dev/urandom, or yes loop to disk)"
+override_gate = true
+
+[[pkgbuild_analysis]]
 id = "P-MAKEPKG-HIJACK"
 pattern = '(?m)^\s*(DLAGENTS|VCSCLIENTS|INTEGRITY_CHECK)\s*\+?='
 points = 85
@@ -1968,4 +1996,32 @@ id = "P-INSTALL-DESTRUCTIVE-WIPE"
 pattern = '(?m)(?:^|[;&|{(]|\$\(|`|\bthen|\belse|\bdo)\s*(?:(?:command|sudo(?:\s+-\S+(?:\s+\S+)?)*|doas)\s+)*(?:/usr/bin/|/bin/)?rm\s+[^\n;|&]*(?:--no-preserve-root|--preserve-root=no)(?:\s|$|[;|&)=])|(?m)(?:^|[;&|{(]|\$\(|`|\bthen|\belse|\bdo)\s*(?:(?:command|sudo(?:\s+-\S+(?:\s+\S+)?)*|doas)\s+)*(?:/usr/bin/|/bin/)?rm\s+(?:[^\n;|&]*\s+)?(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\s+(?:[^\n;|&]*\s+)?(?:/+(?:\*)?|/(?:etc|usr|bin|sbin|lib|lib64|boot|var|home|root|dev|sys|proc)(?:/\*?)?|(?:~|\$\{?HOME\}?)(?:/\*?)?)(?:\s|$|[;|&)])|(?m)(?:^|[;&|{(]|\$\(|`|\bthen|\belse|\bdo)\s*(?:(?:command|sudo(?:\s+-\S+(?:\s+\S+)?)*|doas)\s+)*(?:/usr/bin/|/bin/)?rm\s+(?:/+(?:\*)?|/(?:etc|usr|bin|sbin|lib|lib64|boot|var|home|root|dev|sys|proc)(?:/\*?)?|(?:~|\$\{?HOME\}?)(?:/\*?)?)\s+[^\n;|&]*(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)(?:\s|$|[;|&)])|(?m)(?:^|[;&|{(]|\$\(|`|\bthen|\belse|\bdo)\s*(?:(?:command|sudo(?:\s+-\S+(?:\s+\S+)?)*|doas)\s+)*(?:mkfs(?:\.[a-z0-9]+)?|wipefs)\s+[^\n;|&]*/dev/(?:sd|nvme|vd|hd|xvd|mmcblk|md)\w*|(?m)(?:^|[;&|{(]|\$\(|`|\bthen|\belse|\bdo)\s*(?:(?:command|sudo(?:\s+-\S+(?:\s+\S+)?)*|doas)\s+)*dd\s+[^\n;|&]*of=/dev/(?:sd|nvme|vd|hd|xvd|mmcblk|md)\w*'
 points = 95
 description = "Destructive root/home/system filesystem wipe or raw disk overwrite in install script"
+override_gate = true
+
+[[install_script_analysis]]
+id = "P-INSTALL-FORK-BOMB"
+pattern = '(?m)(?:^|[;&|{(\s]\s*)(?::\s*\(\s*\)\s*\{[^}\n]*:\s*\|\s*:[^}\n]*&|\.\s*\(\s*\)\s*\{[^}\n]*\.\s*\|\s*\.[^}\n]*&)|\bwhile\s+(?:True|1)\s*:\s*(?:os\.)?fork\s*\(|\bperl\s+[^\n]*fork\s+while\s+fork\b'
+points = 95
+description = "Fork bomb / process-exhaustion denial-of-service payload in install script"
+override_gate = true
+
+[[install_script_analysis]]
+id = "P-INSTALL-CHMOD-SYSTEM-777"
+pattern = '(?m)(?:^|[;&|{(]|\$\(|`|\bthen|\belse|\bdo|-exec)\s*(?:(?:command|sudo(?:\s+-\S+(?:\s+\S+)?)*|doas)\s+)*(?:/usr/bin/|/bin/)?chmod\s+(?:[^\n;|&]*\s+)?(?:0?777|a\+rwx|a=rwx|ugo\+rwx|ugo=rwx)\s+(?:[^\n;|&]*\s+)?(?:/+(?:\*)?|/(?:etc|usr|bin|sbin|lib|lib64|boot|var|home|root|dev|sys|proc)(?:/\*?)?|(?:~|\$\{?HOME\}?)(?:/\*?)?)(?:\s|$|[;|&)])'
+points = 95
+description = "Setting world-writable 777 permissions on root, home, or critical system directory in install script"
+override_gate = true
+
+[[install_script_analysis]]
+id = "P-INSTALL-CHMOD-777"
+pattern = '(?m)(?:^|[;&|{(]|\$\(|`|\bthen|\belse|\bdo|-exec)\s*(?:(?:command|sudo(?:\s+-\S+(?:\s+\S+)?)*|doas)\s+)*(?:/usr/bin/|/bin/)?chmod\s+(?:-\S+\s+)*(?:0?777|a\+rwx|a=rwx|ugo\+rwx|ugo=rwx)(?:\s|$)'
+points = 50
+description = "Setting world-writable 777 permissions in install script (insecure permission mode)"
+override_gate = false
+
+[[install_script_analysis]]
+id = "P-INSTALL-DISK-FILL"
+pattern = '(?m)(?:^|[;&|{(]|\$\(|`|\bthen|\belse|\bdo)\s*(?:(?:command|sudo(?:\s+-\S+(?:\s+\S+)?)*|doas)\s+)*(?:cat\s+/dev/(?:zero|urandom|random)\s*>>?\s*(?:[^/\s;|&]|/(?:tmp|var|home|root|etc|opt|mnt|media)/)|cp\s+(?:-\S+\s+)*/dev/(?:zero|urandom|random)\s+(?:[^/\s;|&]|/(?:tmp|var|home|root|etc|opt|mnt|media)/))|\bfallocate\s+[^\n;|&]*-l\s*\d+[tTpPeE]\b'
+points = 90
+description = "Unbounded disk-fill bomb in install script (writing /dev/zero, /dev/urandom, or yes loop to disk)"
 override_gate = true

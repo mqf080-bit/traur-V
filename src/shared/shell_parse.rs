@@ -660,6 +660,241 @@ pub fn same_git_identity(a_email: &str, a_name: &str, b_email: &str, b_name: &st
     !a_n.is_empty() && a_n == b_n
 }
 
+/// Matches bash function definition starts (including symbol names like `:` or `.`).
+static FUNC_DEF_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?m)(?:^|[;&|{(\s])\s*(?:function\s+([A-Za-z_.:][A-Za-z0-9_.:-]*)\s*(?:\(\s*\))?|([A-Za-z_.:][A-Za-z0-9_.:-]*)\s*\(\s*\))\s*\{",
+    )
+    .unwrap()
+});
+
+/// Matches `cat /dev/(zero|urandom|random)` redirected to a target file.
+static CAT_DEV_REDIRECT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\bcat\s+/dev/(?:zero|urandom|random)\b[^\n|]*>>?\s*([^\s;|&)]+)").unwrap()
+});
+
+/// Matches `cp /dev/(zero|urandom|random) <target>`.
+static CP_DEV_FILL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\bcp\s+(?:-\S+\s+)*/dev/(?:zero|urandom|random)\s+([^\s;|&)]+)").unwrap()
+});
+
+/// Matches `yes [args] > <target>` on a standalone (non-piped) `yes` stage.
+static YES_REDIRECT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(?:(?:command|sudo(?:\s+-\S+(?:\s+\S+)?)*|doas)\s+)*(?:/usr/bin/|/bin/)?yes(?:\s+[^>\n]*)?\s*>>?\s*([^\s;|&)]+)",
+    )
+    .unwrap()
+});
+
+/// Matches `dd` reading from `/dev/(zero|urandom|random)` and writing `of=<target>`.
+static DD_INFINITE_SRC_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\bdd\b[^\n|]*\bif=/dev/(?:zero|urandom|random)\b").unwrap()
+});
+static DD_OF_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\bof=([^\s;|&)]+)").unwrap()
+});
+static FALLOCATE_TB_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\bfallocate\s+[^\n|]*-l\s*\d+[tTpPeE]\b").unwrap()
+});
+
+/// Detect arbitrary-named bash fork bombs (e.g. `:(){ :|:& };:`,
+/// `bomb() { bomb | bomb & }; bomb`, or multi-line `f() {\n f | f &\n}`)
+/// on pre-cleaned executable script text (comments and print-only lines stripped).
+pub fn detect_named_fork_bomb(code: &str) -> Option<String> {
+    for caps in FUNC_DEF_RE.captures_iter(code) {
+        let Some(name_match) = caps.get(1).or_else(|| caps.get(2)) else {
+            continue;
+        };
+        let name = name_match.as_str();
+        let full = caps.get(0).unwrap();
+        let body_start = full.end(); // immediately after `{`
+
+        // Walk to matching `}` (bounded to avoid scanning giant normal functions).
+        let mut depth = 1usize;
+        let mut body_end = None;
+        for (rel_idx, ch) in code[body_start..].char_indices() {
+            if rel_idx > 512 {
+                break;
+            }
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        body_end = Some(body_start + rel_idx);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(end) = body_end else {
+            continue;
+        };
+        let body = &code[body_start..end];
+        if has_background_amp(body) && count_command_calls(body, name) >= 2 {
+            let snippet = code[full.start()..=end]
+                .lines()
+                .map(|l| l.trim())
+                .collect::<Vec<_>>()
+                .join(" ");
+            return Some(snippet);
+        }
+    }
+    None
+}
+
+fn has_background_amp(body: &str) -> bool {
+    let bytes = body.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b != b'&' {
+            continue;
+        }
+        let prev = if i > 0 { Some(bytes[i - 1]) } else { None };
+        let next = bytes.get(i + 1).copied();
+        if prev != Some(b'&') && prev != Some(b'>') && next != Some(b'&') && next != Some(b'>') {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_cmd_delim(b: u8) -> bool {
+    b.is_ascii_whitespace() || matches!(b, b';' | b'|' | b'&' | b'(' | b')' | b'{' | b'}')
+}
+
+fn count_command_calls(body: &str, name: &str) -> usize {
+    if name.is_empty() {
+        return 0;
+    }
+    let bytes = body.as_bytes();
+    let mut count = 0;
+    let mut pos = 0;
+    while let Some(found) = body[pos..].find(name) {
+        let start = pos + found;
+        let end = start + name.len();
+        let before_ok = start == 0 || is_cmd_delim(bytes[start - 1]);
+        let after_ok = end == bytes.len() || is_cmd_delim(bytes[end]);
+        if before_ok && after_ok {
+            count += 1;
+            pos = end;
+        } else {
+            pos = start + 1;
+        }
+    }
+    count
+}
+
+fn is_dev_null(target: &str) -> bool {
+    target.trim_matches(|c| c == '\'' || c == '"') == "/dev/null"
+}
+
+/// Detect unbounded disk-fill commands (`cat /dev/zero > file`, `yes > file`,
+/// `dd if=/dev/zero of=file` without `count=`, `cp /dev/urandom file`, or
+/// terabyte-scale `fallocate`) while ignoring bounded `dd ... count=N`,
+/// `yes | installer`, and `> /dev/null`.
+pub fn detect_unbounded_disk_fill(code: &str) -> Option<String> {
+    for raw_line in code.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        // Split line on statement separators (`;`, `&&`, `||`) while preserving pipes.
+        for stmt in split_shell_statements(trimmed) {
+            let stmt = stmt
+                .trim()
+                .trim_start_matches(|c| matches!(c, '{' | '('))
+                .trim_end_matches(|c| matches!(c, '}' | ')' | '&'))
+                .trim();
+            if stmt.is_empty() {
+                continue;
+            }
+            for stage in stmt.split('|') {
+                let stage = stage.trim();
+                let stage = stage
+                    .strip_prefix("then ")
+                    .or_else(|| stage.strip_prefix("else "))
+                    .or_else(|| stage.strip_prefix("do "))
+                    .unwrap_or(stage)
+                    .trim();
+
+                if let Some(caps) = CAT_DEV_REDIRECT_RE.captures(stage)
+                    && !is_dev_null(&caps[1])
+                {
+                    return Some(trimmed.to_string());
+                }
+                if let Some(caps) = CP_DEV_FILL_RE.captures(stage)
+                    && !is_dev_null(&caps[1])
+                {
+                    return Some(trimmed.to_string());
+                }
+                if let Some(caps) = YES_REDIRECT_RE.captures(stage)
+                    && !is_dev_null(&caps[1])
+                {
+                    return Some(trimmed.to_string());
+                }
+                if DD_INFINITE_SRC_RE.is_match(stage)
+                    && !stage.contains("count=")
+                    && let Some(caps) = DD_OF_RE.captures(stage)
+                    && !is_dev_null(&caps[1])
+                {
+                    return Some(trimmed.to_string());
+                }
+                if FALLOCATE_TB_RE.is_match(stage) {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn split_shell_statements(line: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let bytes = line.as_bytes();
+    let mut start = 0;
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) => {
+                if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+                i += 1;
+            }
+            None => {
+                if b == b'\'' || b == b'"' {
+                    quote = Some(b);
+                    i += 1;
+                } else if b == b';' || (b == b'{' && (i == 0 || bytes[i - 1] != b'$')) {
+                    parts.push(&line[start..i]);
+                    start = i + 1;
+                    i += 1;
+                } else if (b == b'&' && bytes.get(i + 1) == Some(&b'&'))
+                    || (b == b'|' && bytes.get(i + 1) == Some(&b'|'))
+                {
+                    parts.push(&line[start..i]);
+                    start = i + 2;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+    if start <= line.len() {
+        parts.push(&line[start..]);
+    }
+    parts
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -787,5 +1022,36 @@ rg.sh)
         assert!(!is_print_only_line(
             r#"echo "$(curl evil.com)" "#
         ));
+    }
+
+    #[test]
+    fn detects_named_and_classic_fork_bombs_without_fp() {
+        assert!(detect_named_fork_bomb(":(){ :|:& };:").is_some());
+        assert!(detect_named_fork_bomb("bomb() { bomb | bomb & }; bomb").is_some());
+        assert!(detect_named_fork_bomb("f() {\n  f | f &\n}\nf").is_some());
+        assert!(detect_named_fork_bomb("function boom { boom & boom & }\nboom").is_some());
+
+        // Benign functions (including `&&`, `2>&1`, `${x:-y}`, and parallel build jobs)
+        assert!(detect_named_fork_bomb("build() {\n  make -j4 2>&1 &\n  wait\n}\n").is_none());
+        assert!(detect_named_fork_bomb("helper() {\n  echo \"${foo:-bar}\"\n  helper_two && helper_three\n}\n").is_none());
+    }
+
+    #[test]
+    fn detects_unbounded_disk_fill_but_allows_bounded_dd_and_piped_yes() {
+        assert!(detect_unbounded_disk_fill("cat /dev/zero > /tmp/fill").is_some());
+        assert!(detect_unbounded_disk_fill("cat /dev/urandom >> ~/junk").is_some());
+        assert!(detect_unbounded_disk_fill("yes > /tmp/junk").is_some());
+        assert!(detect_unbounded_disk_fill("yes 'AAAA' >> /var/tmp/fill").is_some());
+        assert!(detect_unbounded_disk_fill("dd if=/dev/zero of=/tmp/big bs=1M").is_some());
+        assert!(detect_unbounded_disk_fill("dd if=/dev/urandom of=~/fill").is_some());
+        assert!(detect_unbounded_disk_fill("cp /dev/zero /tmp/fill").is_some());
+        assert!(detect_unbounded_disk_fill("fallocate -l 10T /tmp/big").is_some());
+
+        // Legitimate bounded images, piped yes, and /dev/null sinks must NOT trigger
+        assert!(detect_unbounded_disk_fill("dd if=/dev/zero of=test.img bs=1M count=10").is_none());
+        assert!(detect_unbounded_disk_fill("dd if=/dev/zero of=/dev/null bs=1M").is_none());
+        assert!(detect_unbounded_disk_fill("yes | ./installer.sh > /tmp/install.log").is_none());
+        assert!(detect_unbounded_disk_fill("cat /dev/zero > /dev/null").is_none());
+        assert!(detect_unbounded_disk_fill("fallocate -l 64M test.img").is_none());
     }
 }
